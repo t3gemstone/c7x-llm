@@ -1,0 +1,34 @@
+# T3 Foundation Gemstone Project [t3gemstone.org]
+# Copyright (C) 2026 T3 Foundation - https://www.t3vakfi.org
+# SPDX-License-Identifier: Apache-2.0
+# Tasks for running LLM / embedding models on the C7x + MMA of the AM67A (T3 Gemstone O1)
+
+version: '3'
+
+vars:
+  C7X_HOST: '{{ .C7X_HOST | default "192.168.7.2" }}'
+  C7X_USER: '{{ .C7X_USER | default "gemstone" }}'
+  C7X_WORK: '{{ .C7X_WORK | default (printf "%s/c7x-llm-work" .HOME) }}'
+
+env:
+  C7X_HOST: '{{ .C7X_HOST }}'
+  C7X_USER: '{{ .C7X_USER }}'
+  C7X_WORK: '{{ .C7X_WORK }}'
+
+includes:
+  firmware: { taskfile: firmware, dir: firmware }
+  board: { taskfile: board, dir: board }
+  host: { taskfile: host, dir: host }
+
+tasks:
+
+  default:
+    silent: true
+    cmds:
+      - task --list-all --summary
+      - echo -e "\nEnvironment:\n"
+      - echo "  C7X_HOST         = '{{ .C7X_HOST }}'"
+      - echo "  C7X_USER         = '{{ .C7X_USER }}'"
+      - echo "  C7X_WORK         = '{{ .C7X_WORK }}'"
+      - echo "  (optional) C7X_SSH_PASS, C7X_SUDO_PASS - prefer SSH keys and passwordless sudo"
+      - echo ""

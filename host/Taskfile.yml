@@ -1,0 +1,130 @@
+# T3 Foundation Gemstone Project [t3gemstone.org]
+# Copyright (C) 2026 T3 Foundation - https://www.t3vakfi.org
+# SPDX-License-Identifier: Apache-2.0
+
+version: '3'
+
+vars:
+  VENV: '{{ .C7X_WORK }}/venv'
+  # Qwen2.5 checkpoints that task host:download fetches (pinned Hugging Face revisions) and the $C7X_WORK directory each goes to
+  QWEN_SUBDIRS:
+    map: { qwen2.5-0.5b: model, qwen2.5-0.5b-instruct: model_instruct, qwen2.5-1.5b-instruct: model_1p5_instruct }
+  QWEN_MODEL: '{{ .MODEL | default "qwen2.5-0.5b" }}'
+  QWEN_PATH:
+    sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .QWEN_DIR | default (printf "%s/%s" .C7X_WORK (get .QWEN_SUBDIRS .QWEN_MODEL | default "unknown-model")) }}"
+
+tasks:
+
+  setup:
+    desc: Create the Python environment on the host (numpy, tokenizers)
+    cmds:
+      - mkdir -p {{ .C7X_WORK }}
+      - python3 -m venv {{ .VENV }}
+      - '{{ .VENV }}/bin/pip install numpy "tokenizers==0.22.1"'
+
+  download:
+    desc: 'Download a Qwen2.5 checkpoint from Hugging Face at a pinned revision (MODEL=qwen2.5-0.5b|qwen2.5-0.5b-instruct|qwen2.5-1.5b-instruct, default qwen2.5-0.5b; QWEN_DIR=target; WEIGHTS=false: tokenizer and config only)'
+    preconditions:
+      - sh: '{{ if hasKey .QWEN_SUBDIRS .QWEN_MODEL }}true{{ else }}false{{ end }}'
+        msg: 'unknown MODEL={{ .QWEN_MODEL }} (one of: qwen2.5-0.5b qwen2.5-0.5b-instruct qwen2.5-1.5b-instruct)'
+    cmds:
+      # revisions are Hugging Face commit ids (immutable); model.safetensors is checked against its sha256. All three are Apache-2.0.
+      - |
+        set -e
+        case "{{ .QWEN_MODEL }}" in
+          qwen2.5-0.5b)          REPO=Qwen/Qwen2.5-0.5B;          REV=060db6499f32faf8b98477b0a26969ef7d8b9987; SHA=88c142557820ccad55bb59756bfcfcf891de9cc6202816bd346445188a0ed342;;
+          qwen2.5-0.5b-instruct) REPO=Qwen/Qwen2.5-0.5B-Instruct; REV=7ae557604adf67be50417f59c2c2f167def9a775; SHA=fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe;;
+          qwen2.5-1.5b-instruct) REPO=Qwen/Qwen2.5-1.5B-Instruct; REV=989aa7980e4cf806f80c7fef2b1adb7bc71aa306; SHA=dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee;;
+        esac
+        DEST="{{ .QWEN_PATH }}"; mkdir -p "$DEST"
+        FILES="LICENSE config.json generation_config.json tokenizer.json tokenizer_config.json"
+        {{ if ne .WEIGHTS "false" }}FILES="$FILES model.safetensors"{{ end }}
+        echo "$REPO @ $REV -> $DEST"
+        for f in $FILES; do
+          if [ "$f" = model.safetensors ] && [ -f "$DEST/$f" ] && echo "$SHA  $DEST/$f" | sha256sum -c --status; then echo "  $f: already there"; continue; fi
+          echo "  $f"
+          curl -fsSL --retry 5 --retry-delay 5 -C - -o "$DEST/$f.part" "https://huggingface.co/$REPO/resolve/$REV/$f"
+          mv "$DEST/$f.part" "$DEST/$f"
+        done
+        if [ -f "$DEST/model.safetensors" ]; then echo "$SHA  $DEST/model.safetensors" | sha256sum -c --quiet || { echo "model.safetensors: sha256 mismatch"; exit 1; }; fi
+        echo "$REPO $REV" > "$DEST/REVISION"
+        echo "done: $DEST"
+
+  calib-qwen:
+    desc: 'Regenerate host/qwen/chunks.json, the calibration/test token chunks used when packing Qwen (from pydoc texts; the committed file is what the released blobs use)'
+    env:
+      C7X_QWEN_DIR: '{{ .QWEN_PATH }}'
+    cmds:
+      - '{{ .VENV }}/bin/python qwen/mk_texts.py'
+
+  pack-qwen:
+    desc: 'Pack a Qwen2-family checkpoint into an INT8 blob <dir>/model_c7x.bin (MODEL as in host:download, or QWEN_DIR = HF directory)'
+    env:
+      C7X_QWEN_DIR: '{{ .QWEN_PATH }}'
+    preconditions:
+      - sh: test -f "{{ .QWEN_PATH }}/model.safetensors" -a -f "{{ .QWEN_PATH }}/config.json"
+        msg: 'No checkpoint in {{ .QWEN_PATH }}: run "task host:download MODEL={{ .QWEN_MODEL }}" or give QWEN_DIR=<Hugging Face directory>'
+    cmds:
+      - '{{ .VENV }}/bin/python qwen/pack_model.py'
+
+  models-site:
+    desc: 'Build the model directory for packages.t3gemstone.org/llm-models (read by the board tool c7x-llm) in OUT (default build/llm-models) and the archive OUT.zip (ZIP=false: none) from the packed Qwen models (MODELS, default all three; each needs task host:download and task host:pack-qwen first)'
+    vars:
+      OUT_PATH:
+        sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .OUT | default (printf "%s/build/llm-models" .ROOT_DIR) }}"
+      MODEL_LIST: '{{ .MODELS | default "qwen2.5-0.5b-instruct qwen2.5-0.5b qwen2.5-1.5b-instruct" }}'
+      ZIP_ARG: '{{ if ne (.ZIP | default "true") "false" }}--zip "{{ .OUT_PATH }}.zip"{{ end }}'
+    cmds:
+      # index.json + SHA256SUMS + one directory per model (blob, tokenizer, license, README with the modification notice);
+      # upload OUT as it is, e.g. rsync -av --delete build/llm-models/ <server>:<web root>/llm-models/, or OUT.zip
+      # (one file, top directory llm-models/): unzip it in the web root
+      - python3 tools/models_site.py {{ .ZIP_ARG }} "{{ .OUT_PATH }}"{{ range $m := splitList " " .MODEL_LIST }}{{ if $m }} {{ $m }}="{{ $.C7X_WORK }}/{{ get $.QWEN_SUBDIRS $m | default "unknown-model" }}"{{ end }}{{ end }}
+
+  check-bpe:
+    desc: 'Compare the plain-Python tokenizer of the board tool (board/cli/bpe.py) with the tokenizers library (TOKENIZER=tokenizer.json, default the one of MODEL)'
+    vars:
+      TOK_PATH:
+        sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .TOKENIZER | default (printf "%s/tokenizer.json" .QWEN_PATH) }}"
+    cmds:
+      - '{{ .VENV }}/bin/python tools/check_bpe.py "{{ .TOK_PATH }}"'
+
+  pack-bilge:
+    desc: 'Pack Bilge-embedding-1B (HF directory expected at $C7X_WORK/bilge_model) into an INT8 blob'
+    cmds:
+      - '{{ .VENV }}/bin/python bilge/pack_bilge.py'
+
+  export-embed:
+    desc: 'Export the raw bf16 embedding table of Bilge to $C7X_WORK/bilge/embed_bf16.bin (then: task board:upload-embed)'
+    cmds:
+      - '{{ .VENV }}/bin/python bilge/export_embed.py'
+
+  chat:
+    desc: 'Chat with the Instruct model on the board (load it first with: task board:model NAME=...)'
+    interactive: true
+    cmds:
+      - '{{ .VENV }}/bin/python tools/chat_instruct.py'
+
+  generate:
+    desc: 'Continue a text with the base model (PROMPT, N=tokens)'
+    cmds:
+      - '{{ .VENV }}/bin/python tools/chat.py "{{ .PROMPT }}" {{ .N | default 32 }}'
+    requires:
+      vars:
+        - name: PROMPT
+
+  embed-sts:
+    desc: 'Cosine similarity of texts with Bilge (TEXTS="a|b|c")'
+    cmds:
+      - '{{ .VENV }}/bin/python tools/embed.py sts {{ range $i, $t := splitList "|" .TEXTS }}{{ if $i }} {{ end }}"{{ $t }}"{{ end }}'
+    requires:
+      vars:
+        - name: TEXTS
+
+  embed-file:
+    desc: 'Find the passages of a PDF/TXT file closest to a question (QUESTION, FILE, TOP=5)'
+    cmds:
+      - '{{ .VENV }}/bin/python tools/embed.py file "{{ .QUESTION }}" "{{ .FILE }}" {{ .TOP | default 5 }}'
+    requires:
+      vars:
+        - name: QUESTION
+        - name: FILE

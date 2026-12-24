@@ -1,0 +1,231 @@
+# T3 Foundation Gemstone Project [t3gemstone.org]
+# Copyright (C) 2026 T3 Foundation - https://www.t3vakfi.org
+# SPDX-License-Identifier: Apache-2.0
+#
+# Pushing a tag v* publishes a GitHub release with the C7x firmware and the Qwen2.5 models packed for it.
+# Everything is built from the tagged commit with the same tasks as a local build:
+#   firmware: firmware.yml (task firmware:tools/sdk/patch/build)
+#   models:   task host:download (pinned Hugging Face revisions) + task host:pack-qwen, one runner per model
+# The release stays a draft until all parts are uploaded. Run it again for an existing tag from the Actions tab.
+#
+# In a private repository the standard runner (7 GB) cannot pack Qwen2.5-1.5B (about 11 GB of RAM): unless
+# C7X_PACK_RUNNER names a larger runner, CI packs only the two 0.5B models and the release stays a draft until
+# the 1.5B files are added from a workstation (same task and pinned revision):
+#   task host:download MODEL=qwen2.5-1.5b-instruct QWEN_DIR=$C7X_WORK/qwen2.5-1.5b-instruct
+#   { echo "# packed on a workstation from $(git rev-parse --short HEAD)"; /usr/bin/time -v task host:pack-qwen QWEN_DIR=$C7X_WORK/qwen2.5-1.5b-instruct 2>&1; } | tee qwen2.5-1.5b-instruct_pack.log
+#   cp $C7X_WORK/qwen2.5-1.5b-instruct/model_c7x.bin qwen2.5-1.5b-instruct_c7x.bin; sha256sum qwen2.5-1.5b-instruct_c7x.bin > qwen2.5-1.5b-instruct_c7x.bin.sha256
+#   cp $C7X_WORK/qwen2.5-1.5b-instruct/tokenizer.json qwen2.5-1.5b-instruct_tokenizer.json; sha256sum qwen2.5-1.5b-instruct_tokenizer.json > qwen2.5-1.5b-instruct_tokenizer.json.sha256
+#   gh release upload <tag> qwen2.5-1.5b-instruct_c7x.bin* qwen2.5-1.5b-instruct_tokenizer.json* qwen2.5-1.5b-instruct_pack.log
+# then run this workflow again for the tag (Actions tab, or gh workflow run release.yml -f tag=<tag>).
+
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: existing tag to build the release for (e.g. v1.0.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  C7X_WORK: /home/runner/c7x-llm-work
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Create the draft release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "release $TAG exists, assets will be replaced"
+          else gh release create "$TAG" --draft --verify-tag --title "c7x-llm $TAG" --notes "Building..."; fi
+
+  firmware:
+    needs: draft
+    uses: ./.github/workflows/firmware.yml
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
+
+  models:
+    needs: draft
+    # packing Qwen2.5-1.5B needs about 11 GB of RAM: the standard runner of a public repository (16 GB) or a larger
+    # runner named in the repository variable C7X_PACK_RUNNER; it takes about 2.7 CPU hours. A private repository
+    # without C7X_PACK_RUNNER packs only the 0.5B models here (see the top of this file)
+    runs-on: ${{ vars.C7X_PACK_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJSON((github.event.repository.private && !vars.C7X_PACK_RUNNER) && '["qwen2.5-0.5b","qwen2.5-0.5b-instruct"]' || '["qwen2.5-0.5b","qwen2.5-0.5b-instruct","qwen2.5-1.5b-instruct"]') }}
+    env:
+      QWEN_DIR: /home/runner/c7x-llm-work/${{ matrix.model }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - uses: arduino/setup-task@v3
+        with:
+          version: 3.x
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Python environment
+        run: task host:setup
+      - name: Download ${{ matrix.model }} from Hugging Face
+        run: task host:download MODEL=${{ matrix.model }} QWEN_DIR="$QWEN_DIR"
+      - name: Pack
+        run: |
+          set -o pipefail
+          /usr/bin/time -v task host:pack-qwen QWEN_DIR="$QWEN_DIR" 2>&1 | tee ${{ matrix.model }}_pack.log
+      - name: Upload to the release
+        run: |
+          B=${{ matrix.model }}_c7x.bin
+          T=${{ matrix.model }}_tokenizer.json   # c7x-llm run <model>_c7x.bin finds it next to the blob
+          mv "$QWEN_DIR/model_c7x.bin" "$B"
+          cp "$QWEN_DIR/tokenizer.json" "$T"
+          sha256sum "$B" > "$B.sha256"
+          sha256sum "$T" > "$T.sha256"
+          cp "$QWEN_DIR/LICENSE" LICENSE-Qwen2.5.txt
+          gh release upload "$TAG" "$B" "$B.sha256" "$T" "$T.sha256" ${{ matrix.model }}_pack.log LICENSE-Qwen2.5.txt --clobber
+
+  publish:
+    needs: [firmware, models]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          path: repo
+      - uses: actions/download-artifact@v8
+        with:
+          name: c7x-llm-firmware-${{ github.sha }}
+      - name: Upload the firmware, build llm-models.zip, write the release notes, publish
+        run: |
+          FW=vx_app_rtos_linux_c7x_1.out
+          DEB=t3-c7x-llm-firmware_${TAG#v}_arm64.deb
+          if [ ! -f "$DEB" ]; then
+            echo "::error::$DEB not built: PKG_VERSION in firmware/Taskfile.yml must match the tag $TAG (found: $(ls *.deb))"; exit 1
+          fi
+          sha256sum "$FW" > "$FW.sha256"
+          sha256sum "$DEB" > "$DEB.sha256"
+          gh release upload "$TAG" "$FW" "$FW.sha256" "$DEB" "$DEB.sha256" --clobber
+          gh release download "$TAG" --pattern '*_pack.log' --dir logs
+          MODELS="qwen2.5-0.5b qwen2.5-0.5b-instruct qwen2.5-1.5b-instruct"
+          ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          missing=""
+          for m in $MODELS; do for a in ${m}_c7x.bin ${m}_c7x.bin.sha256 ${m}_tokenizer.json ${m}_tokenizer.json.sha256 ${m}_pack.log; do
+            grep -qx "$a" <<< "$ASSETS" || missing="$missing $a"; done; done
+          check() { grep -hE "agreement|emulated greedy" "logs/$1_pack.log" | sed 's/^/    /' || true; }
+          # the model directory of the model server (packages.t3gemstone.org/llm-models) as one archive, from the model files of
+          # this release (task host:models-site); only when all models are there, and only below the 2 GiB limit of a release file
+          ZIP=""
+          if [ -z "$missing" ]; then
+            gh release download "$TAG" --pattern '*_c7x.bin' --pattern '*_c7x.bin.sha256' --pattern '*_tokenizer.json' \
+              --pattern '*_tokenizer.json.sha256' --pattern LICENSE-Qwen2.5.txt --dir dl
+            (cd dl && sha256sum -c *.sha256)
+            args=""
+            for m in $MODELS; do
+              mkdir -p "src/$m"
+              mv "dl/${m}_c7x.bin" "src/$m/model_c7x.bin"; mv "dl/${m}_tokenizer.json" "src/$m/tokenizer.json"; cp dl/LICENSE-Qwen2.5.txt "src/$m/LICENSE"
+              args="$args $m=src/$m"
+            done
+            python3 repo/host/tools/models_site.py --zip llm-models.zip llm-models $args
+            rm -rf src dl
+            if [ "$(stat -c %s llm-models.zip)" -lt 2147483648 ]; then
+              gh release upload "$TAG" llm-models.zip llm-models.zip.sha256 --clobber; ZIP=llm-models.zip
+            else echo "::warning::llm-models.zip is larger than 2 GiB, not uploaded"; fi
+          fi
+          {
+            echo "## C7x firmware"
+            echo
+            echo "The LLM engine for both C7x cores (c71_0, c71_1: one independent session per core) and the main R5F firmware it needs,"
+            echo "built from $TAG with TI Processor SDK RTOS 11.00.00.06, TI C7000 5.0.0.LTS and TI Arm Clang 3.2.2.LTS. One firmware runs"
+            echo "every model below (and Bilge-embedding-1B): the model is a separate file, loaded at run time. It contains TI software under"
+            echo "TI's licenses (see the TI SDK manifest)."
+            echo
+            echo "\`$DEB\`: Debian package, installed on the board; it needs no other package. It puts the firmware into"
+            echo "\`/lib/firmware/c7x-llm/\` and adds the \`k3-am67a-t3-gem-o1-c7x-llm.dtbo\` overlay (and the Edge AI overlay of the board"
+            echo "image, for the memory carveouts) to \`/boot/uEnv.txt\`. No other firmware file is changed; removing the package brings the"
+            echo "previous firmware back. While it is installed, Edge AI (TIDL) applications cannot use the C7x cores."
+            echo
+            echo "\`\`\`bash"
+            echo "curl -fLO https://github.com/$GH_REPO/releases/download/$TAG/$DEB"
+            echo "sudo apt install ./$DEB"
+            echo "sudo reboot"
+            echo "sudo apt remove t3-c7x-llm-firmware && sudo reboot   # back to the previous firmware"
+            echo "\`\`\`"
+            echo
+            echo "The package also installs the \`c7x-llm\` command, which downloads the models from"
+            echo "https://packages.t3gemstone.org/llm-models/ and runs them on the board: \`c7x-llm list\`,"
+            echo "\`c7x-llm run qwen2.5-0.5b-instruct\` (chat), \`c7x-llm window 1536\` (for qwen2.5-1.5b-instruct, then reboot)."
+            if [ -n "$ZIP" ]; then
+              echo
+              echo "\`$ZIP\`: that model directory (the models below with \`index.json\`, \`SHA256SUMS\`, licenses and READMEs) as one"
+              echo "archive, built with \`task host:models-site\` from the model files of this release; unzip it in the web root of the model"
+              echo "server, or copy it to a USB stick for \`c7x-llm --url <directory>\`."
+            fi
+            echo
+            echo "\`$FW\`: the c71_0 firmware of the package as a plain file. From the host, install the package with"
+            echo "\`task board:deb DEB=$DEB\` (reboots the board)."
+            echo
+            echo "## Models"
+            echo
+            echo "Qwen2.5 checkpoints converted to the INT8 format of the C7x engine (\`task host:pack-qwen\`); these are modified"
+            echo "(quantized) versions of the original weights, licensed under Apache-2.0 (\`LICENSE-Qwen2.5.txt\`)."
+            echo
+            echo "| File | Model | Hugging Face revision | Weights carveout |"
+            echo "|---|---|---|---|"
+            echo "| \`qwen2.5-0.5b_c7x.bin\` | Qwen2.5-0.5B (base, text continuation) | [Qwen/Qwen2.5-0.5B@060db64](https://huggingface.co/Qwen/Qwen2.5-0.5B/tree/060db6499f32faf8b98477b0a26969ef7d8b9987) | default 512 MB |"
+            echo "| \`qwen2.5-0.5b-instruct_c7x.bin\` | Qwen2.5-0.5B-Instruct (chat) | [Qwen/Qwen2.5-0.5B-Instruct@7ae5576](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775) | default 512 MB |"
+            echo "| \`qwen2.5-1.5b-instruct_c7x.bin\` | Qwen2.5-1.5B-Instruct (chat) | [Qwen/Qwen2.5-1.5B-Instruct@989aa79](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/tree/989aa7980e4cf806f80c7fef2b1adb7bc71aa306) | 1536 MB (\`c7x-llm window 1536\`, or \`task board:overlay SIZE=1536\`) |"
+            echo
+            echo "Each model has its tokenizer as \`<model>_tokenizer.json\` (the unchanged \`tokenizer.json\` of the revision above)."
+            echo "On the board, with the Debian package installed (\`c7x-llm\` finds the tokenizer next to the model file):"
+            echo
+            echo "\`\`\`bash"
+            echo "curl -fLO https://github.com/$GH_REPO/releases/download/$TAG/qwen2.5-0.5b-instruct_c7x.bin"
+            echo "curl -fLO https://github.com/$GH_REPO/releases/download/$TAG/qwen2.5-0.5b-instruct_tokenizer.json"
+            echo "c7x-llm run ./qwen2.5-0.5b-instruct_c7x.bin"
+            echo "\`\`\`"
+            echo
+            echo "From the host, with the host tools:"
+            echo
+            echo "\`\`\`bash"
+            echo "task board:upload BLOB=qwen2.5-1.5b-instruct_c7x.bin"
+            echo "task board:model NAME=qwen2.5-1.5b-instruct_c7x.bin"
+            echo "task host:download MODEL=qwen2.5-0.5b-instruct WEIGHTS=false   # tokenizer for task host:chat (same for all Qwen2.5 sizes)"
+            echo "task host:chat"
+            echo "\`\`\`"
+            echo
+            echo "Quantization check on the host (engine emulator vs. float model, from the pack logs):"
+            echo
+            for m in $MODELS; do echo "* $m$(grep -qs '^# packed on a workstation' logs/${m}_pack.log && echo ' (packed on a workstation: the runner has too little memory)')"; echo; echo '  ```'; check $m; echo '  ```'; done
+            echo
+            echo "Each file has a \`.sha256\`; the \`*_pack.log\` files are the full packer output."
+          } > notes.md
+          if [ -n "$missing" ]; then
+            gh release edit "$TAG" --notes-file notes.md
+            echo "::warning::release $TAG stays a draft, missing:$missing (add them from a workstation, see the top of release.yml, then run this workflow again for $TAG)"
+          else gh release edit "$TAG" --notes-file notes.md --draft=false; fi

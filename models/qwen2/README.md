@@ -1,0 +1,2 @@
+# Qwen2-family (decoder)
+Packer: `host/qwen/pack_model.py` (uses `host/qwen/*.py` helpers; `task host:pack-qwen MODEL=...` or `QWEN_DIR=<HF directory>`; `task host:download` fetches the tested checkpoints at pinned revisions). Calibration uses the committed `host/qwen/chunks.json` (`task host:calib-qwen` regenerates it). Dimensions are read from config.json and written to the blob header; tested with Qwen2.5-0.5B, Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct (limits: docs/ADDING_MODELS.md).

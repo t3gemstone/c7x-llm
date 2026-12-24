@@ -1,0 +1,3 @@
+# Re-run postinst ("triggered") when t3-edgeai-firmware is installed, upgraded or removed: its postrm takes the
+# Edge AI overlay (memory carveouts) out of /boot/uEnv.txt, which this package needs as well.
+interest-noawait /lib/firmware/vision_apps_eaik

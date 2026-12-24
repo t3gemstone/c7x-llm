@@ -1,0 +1,112 @@
+# T3 Foundation Gemstone Project [t3gemstone.org]
+# Copyright (C) 2026 T3 Foundation - https://www.t3vakfi.org
+# SPDX-License-Identifier: Apache-2.0
+#
+# Board tasks. Board access (ssh, scp, sudo, trace, wait) goes through ./c7x.sh, configured by C7X_HOST, C7X_USER,
+# and optionally C7X_SSH_PASS / C7X_SUDO_PASS (prefer SSH keys and passwordless sudo).
+
+version: '3'
+
+vars:
+  BOARD_FILES: c7x_dev.py loader.py client.py rpc_client.py rescan.py dbg.py bilge_client.py dma_bench.py
+  # c71_0 firmware file of the earlier install method (link j722s-c71_0-fw), set back by task board:deb and rollback-firmware
+  BOARD_FW_NAME: vx_app_rtos_linux_c7x_1_llm.out
+
+tasks:
+
+  install:
+    desc: Copy the board-side helper scripts to the board
+    cmds:
+      - ./c7x.sh put {{ .BOARD_FILES }}
+      - echo installed
+
+  overlay:
+    desc: 'Resize the weights carveout (SIZE MB, default 1024: Bilge-embedding-1B; 1536: Qwen2.5-1.5B); changes the boot configuration'
+    prompt: This changes /boot/uEnv.txt and adds a device-tree overlay on the board (backups are kept). Continue?
+    vars:
+      SIZE: '{{ .SIZE | default "1024" }}'
+      N: '{{ if eq .SIZE "1024" }}1g{{ else }}{{ .SIZE }}m{{ end }}'
+    cmds:
+      # the stock overlay stays untouched; uEnv.txt is backed up once to /boot/uEnv.txt.bak-c7x-llm (rollback: docs/SETUP.md)
+      - ./c7x.sh put make_overlay.py
+      - |
+        ./c7x.sh sudo "H=/home/$C7X_USER; O=/boot/overlays/k3-am67a-t3-gem-o1-edgeai-apps; test -f \$O.dtbo && python3 \$H/make_overlay.py \$O.dtbo \$O-{{ .N }}.dtbo {{ .SIZE }} && (test -f /boot/uEnv.txt.bak-c7x-llm || cp /boot/uEnv.txt /boot/uEnv.txt.bak-c7x-llm) && sed -i -E \"/^overlays=/s/k3-am67a-t3-gem-o1-edgeai-apps(-[0-9]+[gm])?\\.dtbo/k3-am67a-t3-gem-o1-edgeai-apps-{{ .N }}.dtbo/\" /boot/uEnv.txt && sync && grep ^overlays= /boot/uEnv.txt"
+      - |
+        printf 'now reboot the board (task board:reboot) and check: grep 8a0000000 /proc/iomem  ->  8a0000000-%x : reserved\n' $(( 0x8A0000000 + ({{ .SIZE }} << 20) - 1 ))
+
+  overlay-1g:
+    desc: Same as 'task board:overlay SIZE=1024'
+    cmds:
+      - task: overlay
+        vars: { SIZE: '1024' }
+
+  reboot:
+    desc: Reboot the board and wait until it is back
+    cmds:
+      - ./c7x.sh sudo "systemctl reboot" || true
+      - ./c7x.sh wait
+
+  deb:
+    desc: 'Install the Debian package t3-c7x-llm-firmware on the board and reboot it (DEB=path to the .deb; task firmware:deploy builds it and calls this): both C7x cores (c71_0, c71_1) and the main R5F run the c7x-llm firmware'
+    requires:
+      vars: [DEB]
+    vars:
+      DEB_PATH:
+        sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .DEB }}"
+    preconditions:
+      - sh: test -f "{{ .DEB_PATH }}"
+        msg: 'Package not found: {{ .DEB_PATH }}'
+    cmds:
+      - ./c7x.sh put "{{ .DEB_PATH }}" -as t3-c7x-llm-firmware.deb
+      # dpkg -i also reinstalls a package of the same version (a new build); the c71_0 firmware of the earlier install method
+      # (j722s-c71_0-fw -> {{ .BOARD_FW_NAME }}) is set back to the stock one, so that removing the package brings back the stock firmware
+      - |
+        ./c7x.sh sudo "set -e; dpkg -i /home/$C7X_USER/t3-c7x-llm-firmware.deb; rm -f /home/$C7X_USER/t3-c7x-llm-firmware.deb; cd /lib/firmware; if [ \"\$(readlink j722s-c71_0-fw)\" = {{ .BOARD_FW_NAME }} ] && [ -e vision_apps_eaik/vx_app_rtos_linux_c7x_1.out ]; then ln -sfn vision_apps_eaik/vx_app_rtos_linux_c7x_1.out j722s-c71_0-fw && rm -f {{ .BOARD_FW_NAME }}; fi; sync"
+      - ./c7x.sh sudo "systemctl reboot" || true
+      - ./c7x.sh wait
+      - ./c7x.sh sudo "c7x-llm status"
+
+  upload:
+    desc: 'Copy a packed model blob to the board home directory (BLOB=path, optional NAME=file name on the board)'
+    requires:
+      vars: [BLOB]
+    vars:
+      BLOB_PATH:
+        sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .BLOB }}"
+    cmds:
+      - ./c7x.sh put "{{ .BLOB_PATH }}" {{ if .NAME }}-as "{{ .NAME }}"{{ end }}
+
+  upload-embed:
+    desc: 'Copy the Bilge bf16 embedding table to ~/embed_bf16.bin on the board (EMBED=path, default $C7X_WORK/bilge/embed_bf16.bin)'
+    vars:
+      EMBED_PATH:
+        sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .EMBED | default (printf "%s/bilge/embed_bf16.bin" .C7X_WORK) }}"
+    cmds:
+      - ./c7x.sh put "{{ .EMBED_PATH }}" -as embed_bf16.bin
+
+  model:
+    desc: Load an uploaded blob into the C7x window and activate it (NAME=file name on the board, e.g. model_c7x.bin or model_enc1.bin)
+    requires:
+      vars: [NAME]
+    cmds:
+      # loads the blob into the weight window (/dev/mem at 0x8A0000000) and makes the engine re-read it; one model is resident at a time
+      - |
+        set -e
+        SZ=$(./c7x.sh ssh "stat -c %s ~/{{ .NAME }}")
+        ./c7x.sh sudo "python3 /home/$C7X_USER/loader.py $SZ /home/$C7X_USER/{{ .NAME }} && python3 /home/$C7X_USER/rescan.py"
+      - ./c7x.sh trace 20 | grep -E "weights found" | tail -1
+
+  status:
+    desc: Show the carveout, the C7x state and the last C7x trace lines (N lines, default 10)
+    cmds:
+      - ./c7x.sh sudo "grep -E '^ *8(80|a0)000000-.*reserved' /proc/iomem; cat /sys/class/remoteproc/remoteproc0/state"
+      - ./c7x.sh trace {{ .N | default "10" }}
+
+  rollback-firmware:
+    desc: Restore the stock TI EdgeAI C7x firmware and reboot
+    prompt: This replaces the C7x firmware with the stock one (the LLM engine stops working). Continue?
+    cmds:
+      # the Debian package is removed (its postrm takes its overlays out of /boot/uEnv.txt), and the j722s-c71_0-fw link of
+      # t3-edgeai-firmware is set back if the earlier install method changed it
+      - ./c7x.sh sudo "if dpkg-query -W -f='\${Status}' t3-c7x-llm-firmware 2>/dev/null | grep -q 'ok installed'; then apt-get remove -y t3-c7x-llm-firmware; fi; cd /lib/firmware; if [ \"\$(readlink j722s-c71_0-fw)\" = {{ .BOARD_FW_NAME }} ] && [ -e vision_apps_eaik/vx_app_rtos_linux_c7x_1.out ]; then ln -sfn vision_apps_eaik/vx_app_rtos_linux_c7x_1.out j722s-c71_0-fw && rm -f {{ .BOARD_FW_NAME }}; fi; sync && systemctl reboot" || true
+      - ./c7x.sh wait

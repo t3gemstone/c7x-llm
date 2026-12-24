@@ -1,0 +1,16 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: c7x-llm
+Source: https://github.com/t3gemstone/c7x-llm
+
+Files: *
+Copyright: 2026 T3 Foundation - https://www.t3vakfi.org
+License: Apache-2.0
+ The LLM engine (firmware/llm_engine.c), the patches to the TI SDK, the device-tree overlay and the
+ packaging. On Debian systems the full text of the license is in /usr/share/common-licenses/Apache-2.0.
+
+Files: lib/firmware/c7x-llm/vx_app_rtos_linux_c7x_1.out
+Copyright: Texas Instruments Incorporated
+License: TI-SDK
+ The firmware image also contains software of TI Processor SDK RTOS J722S 11.00.00.06 (FreeRTOS, PDK/MCU+ drivers,
+ TIOVX, MMALIB, app_utils, vision_apps), linked into it under TI's licenses: see the software manifest of the SDK
+ (https://www.ti.com/tool/download/PROCESSOR-SDK-RTOS-J722S/11.00.00.06).

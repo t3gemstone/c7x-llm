@@ -1,0 +1,29 @@
+Package: @PACKAGE@
+Version: @VERSION@
+Section: kernel
+Priority: optional
+Architecture: @ARCH@
+Installed-Size: @INSTALLED_SIZE@
+Maintainer: T3 Gemstone Project Development Team <support@t3gemstone.org>
+Homepage: https://github.com/t3gemstone/c7x-llm
+Depends: python3 (>= 3.8)
+Description: LLM and text embedding engine firmware for the C7x DSPs of T3 Gemstone O1
+ Firmware for both C7x cores (c71_0, c71_1) that runs Qwen2.5 language
+ models and the Bilge-embedding-1B text embedding model on the C7x and its
+ MMA, one independent session per core, plus the main R5F firmware that they
+ need. Built with TI Processor SDK RTOS J722S 11.00.00.06.
+ .
+ The models are separate files, loaded at run time. The c7x-llm command
+ lists, downloads (from packages.t3gemstone.org/llm-models by default) and
+ runs them on the board: "c7x-llm run qwen2.5-0.5b-instruct" starts a chat.
+ "c7x-llm window 1536" enlarges the weights window for larger models.
+ .
+ The firmware is installed to /lib/firmware/c7x-llm/ and selected with the
+ k3-am67a-t3-gem-o1-c7x-llm.dtbo device tree overlay, which installation
+ copies to /boot/overlays and appends to the overlays= line of
+ /boot/uEnv.txt, together with the Edge AI overlay of the board image
+ (memory carveouts) if it is not there yet. No other firmware file is
+ changed: removing this package takes the overlays out again. While it is
+ installed, Edge AI (TIDL) applications cannot use the C7x cores.
+ .
+ A reboot is required for the change to take effect.

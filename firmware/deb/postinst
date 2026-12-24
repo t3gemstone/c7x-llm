@@ -1,0 +1,96 @@
+#!/bin/sh
+# T3 Foundation Gemstone Project [t3gemstone.org]
+# Copyright (C) 2026 T3 Foundation - https://www.t3vakfi.org
+# SPDX-License-Identifier: Apache-2.0
+
+set -e
+
+PKG=t3-c7x-llm-firmware
+BOOT_DIR=$DPKG_ROOT/boot
+UENV_FILE=$BOOT_DIR/uEnv.txt
+OVERLAY=k3-am67a-t3-gem-o1-c7x-llm.dtbo
+SRC=$DPKG_ROOT/usr/lib/$PKG/$OVERLAY
+# memory carveouts of the remote cores, part of the board image (BSP); t3-edgeai-firmware enables it too
+EDGEAI=k3-am67a-t3-gem-o1-edgeai-apps.dtbo
+STATE=$DPKG_ROOT/var/lib/$PKG
+
+# Act on a fresh install, an upgrade, dpkg-reconfigure, or the trigger on /lib/firmware/vision_apps_eaik (see
+# DEBIAN/triggers): removing t3-edgeai-firmware takes the Edge AI overlay out of uEnv.txt, and this puts it back.
+case "$1" in
+    configure|triggered) ;;
+    *) exit 0 ;;
+esac
+
+# /boot is the FAT boot partition, where dpkg cannot keep files reliably: the overlay is shipped under
+# /usr/lib/$PKG and copied here (again on every upgrade, so that it stays current).
+if [ ! -d "$BOOT_DIR/overlays" ] || [ ! -f "$UENV_FILE" ]; then
+    echo "WARNING: $BOOT_DIR/overlays or $UENV_FILE not found, the c7x-llm firmware is not enabled." >&2
+    echo "         Copy $SRC to the overlays directory of the boot partition and append" >&2
+    echo "         $EDGEAI and $OVERLAY to the overlays= line of uEnv.txt manually." >&2
+    exit 0
+fi
+cp "$SRC" "$BOOT_DIR/overlays/$OVERLAY.tmp"
+mv "$BOOT_DIR/overlays/$OVERLAY.tmp" "$BOOT_DIR/overlays/$OVERLAY"
+
+# U-Boot applies the last definition of a variable, so only the last overlays= line matters. Compare its
+# value word by word so that no entry is ever duplicated by a reinstall or an upgrade.
+value=$(sed -n 's/^overlays=//p' "$UENV_FILE" | tail -n 1 | tr '\t\r' '  ')
+add=""
+case " $value " in
+    # the Edge AI overlay, also in the variants with a larger weights carveout (task board:overlay)
+    *edgeai-apps*) ;;
+    *)  if [ -f "$BOOT_DIR/overlays/$EDGEAI" ]; then
+            add="$EDGEAI"
+            mkdir -p "$STATE"; touch "$STATE/edgeai-overlay-added"
+        else
+            echo "WARNING: $BOOT_DIR/overlays/$EDGEAI not found: the remote cores have no memory carveouts" >&2
+            echo "         and the firmware cannot start. Install the board's BSP overlays first." >&2
+        fi ;;
+esac
+case " $value " in
+    *" $OVERLAY "*|*"/$OVERLAY "*) ;;
+    *)  add="$add $OVERLAY" ;;
+esac
+
+# a weights window of "c7x-llm window" resizes the carveout of the Edge AI overlay, so it has to stay after it (an
+# Edge AI overlay added above goes to the end); its overlay file is refreshed from /usr/lib/$PKG
+win=""
+for w in $value; do
+    case "$w" in
+        k3-am67a-t3-gem-o1-c7x-llm-window-1g.dtbo|*/k3-am67a-t3-gem-o1-c7x-llm-window-1g.dtbo|\
+        k3-am67a-t3-gem-o1-c7x-llm-window-1536m.dtbo|*/k3-am67a-t3-gem-o1-c7x-llm-window-1536m.dtbo) win=${w##*/} ;;
+    esac
+done
+if [ -n "$win" ] && [ -n "$add" ]; then
+    line=$(grep -n '^overlays=' "$UENV_FILE" | tail -n 1 | cut -d: -f1)
+    sed -i -E -e "${line}s#[[:space:]]+[^[:space:]]*k3-am67a-t3-gem-o1-c7x-llm-window-[0-9]+[gm]\.dtbo##g" \
+              -e "${line}s#=[^[:space:]]*k3-am67a-t3-gem-o1-c7x-llm-window-[0-9]+[gm]\.dtbo[[:space:]]*#=#" "$UENV_FILE"
+    add="$add $win"
+fi
+if [ -n "$win" ] && [ -f "$DPKG_ROOT/usr/lib/$PKG/$win" ]; then
+    cp "$DPKG_ROOT/usr/lib/$PKG/$win" "$BOOT_DIR/overlays/$win.tmp"
+    mv "$BOOT_DIR/overlays/$win.tmp" "$BOOT_DIR/overlays/$win"
+fi
+
+for ov in $add; do
+    line=$(grep -n '^overlays=' "$UENV_FILE" | tail -n 1 | cut -d: -f1)
+    if [ -n "$line" ]; then
+        # append to the end of the line, separated by a space; trailing whitespace is swallowed and an empty
+        # value gets no leading space
+        sed -i -e "${line}s/[[:space:]]*\$/ $ov/" \
+               -e "${line}s/^overlays=[[:space:]]*/overlays=/" "$UENV_FILE"
+    else
+        if [ -n "$(tail -c 1 "$UENV_FILE")" ]; then
+            echo >> "$UENV_FILE"
+        fi
+        echo "overlays=$ov" >> "$UENV_FILE"
+    fi
+    echo "$UENV_FILE: added $ov to the overlays= line."
+done
+sync
+
+if [ -z "$add" ]; then
+    echo "$UENV_FILE: $OVERLAY is already in the overlays= line."
+else
+    echo "A reboot is required for the C7x cores and the main R5F to load the c7x-llm firmware."
+fi

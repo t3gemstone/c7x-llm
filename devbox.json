@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.13.7/.schema/devbox.schema.json",
+  "packages": [
+    "go-task@latest",
+    "python@3.10",
+    "sshpass@latest",
+    "poppler_utils@latest",
+    "dtc@latest",
+    "dpkg@latest"
+  ],
+  "shell": {
+    "init_hook": [
+      "source <(task --completion $(basename $SHELL))",
+      "export PS1='📦 devbox:\\[\\033[01;34m\\]\\W\\[\\033[00m\\]> '"
+    ]
+  }
+}

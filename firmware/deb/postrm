@@ -1,0 +1,87 @@
+#!/bin/sh
+# T3 Foundation Gemstone Project [t3gemstone.org]
+# Copyright (C) 2026 T3 Foundation - https://www.t3vakfi.org
+# SPDX-License-Identifier: Apache-2.0
+
+set -e
+
+PKG=t3-c7x-llm-firmware
+BOOT_DIR=$DPKG_ROOT/boot
+UENV_FILE=$BOOT_DIR/uEnv.txt
+OVERLAY=k3-am67a-t3-gem-o1-c7x-llm.dtbo
+EDGEAI=k3-am67a-t3-gem-o1-edgeai-apps.dtbo
+# weights windows of "c7x-llm window 1024|1536"
+WINDOWS="k3-am67a-t3-gem-o1-c7x-llm-window-1g.dtbo k3-am67a-t3-gem-o1-c7x-llm-window-1536m.dtbo"
+STATE=$DPKG_ROOT/var/lib/$PKG
+
+# Drop the given overlays from every overlays= line, together with entries that have a directory prefix
+# (dir/<overlay>). Other lines are kept as they are.
+remove_overlays() {
+    [ -f "$UENV_FILE" ] || return 0
+    tmp=$(mktemp "$UENV_FILE.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    awk -v ovs="$*" '
+        function is_overlay(w,   i, ov) {
+            for (i = 1; i <= nov; i++) {
+                ov = list[i]
+                if (w == ov || substr(w, length(w) - length(ov)) == "/" ov)
+                    return 1
+            }
+            return 0
+        }
+        BEGIN { nov = split(ovs, list, " ") }
+        /^overlays=/ {
+            cr = sub(/\r$/, "")
+            n = split(substr($0, length("overlays=") + 1), words, /[ \t]+/)
+            kept = ""
+            found = 0
+            for (i = 1; i <= n; i++) {
+                if (words[i] == "")
+                    continue
+                if (is_overlay(words[i]))
+                    found = 1
+                else
+                    kept = kept (kept == "" ? "" : " ") words[i]
+            }
+            if (found)
+                $0 = "overlays=" kept
+            if (cr)
+                $0 = $0 "\r"
+        }
+        { print }
+    ' "$UENV_FILE" > "$tmp"
+    if ! cmp -s "$tmp" "$UENV_FILE"; then
+        # write in place so that the file keeps its owner and mode
+        cat "$tmp" > "$UENV_FILE"
+        echo "$UENV_FILE: removed $* from the overlays= line."
+        echo "A reboot is required for the remote cores to load their previous firmware."
+    fi
+    rm -f "$tmp"
+}
+
+remove_all() {
+    ovs="$OVERLAY $WINDOWS"
+    # the Edge AI overlay only if this package added it and t3-edgeai-firmware (which enables it as well) is not installed
+    if [ -f "$STATE/edgeai-overlay-added" ]; then
+        if ! dpkg-query -W -f='${Status}' t3-edgeai-firmware 2>/dev/null | grep -q 'ok installed'; then
+            ovs="$ovs $EDGEAI"
+        fi
+        rm -f "$STATE/edgeai-overlay-added"
+        rmdir "$STATE" 2>/dev/null || true
+    fi
+    remove_overlays $ovs
+    rm -f "$BOOT_DIR/overlays/$OVERLAY" "$BOOT_DIR/overlays/$OVERLAY.tmp"
+    for w in $WINDOWS; do rm -f "$BOOT_DIR/overlays/$w" "$BOOT_DIR/overlays/$w.tmp"; done
+    sync
+}
+
+# An upgrade keeps the overlays; purge runs after remove, which has already taken them out, and deletes the downloaded models.
+case "$1" in
+    remove|abort-install)
+        remove_all
+        ;;
+    purge)
+        # models downloaded with c7x-llm (they stay after a remove)
+        rm -rf "$DPKG_ROOT/var/lib/c7x-llm" "$DPKG_ROOT/run/c7x-llm"
+        ;;
+esac

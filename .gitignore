@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.bin
+*.safetensors
+*.gguf
+*.out
+*.map
+work/
+# TI SDK, compiler and their downloads (task firmware:sdk / firmware:tools)
+.downloads/
+.ti/
+# Debian package (task firmware:deb)
+/build/

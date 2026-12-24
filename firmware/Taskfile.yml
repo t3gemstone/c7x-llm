@@ -1,0 +1,287 @@
+# T3 Foundation Gemstone Project [t3gemstone.org]
+# Copyright (C) 2026 T3 Foundation - https://www.t3vakfi.org
+# SPDX-License-Identifier: Apache-2.0
+#
+# C7x firmware: TI SDK download, patching, build, installation on the board.
+# Tested with ti-processor-sdk-rtos-j722s-evm-11_00_00_06 (recommended), ti-firmware-builder-j722s-evm-11_00_00_06
+# and (build only) ti-processor-sdk-rtos-j722s-evm-11_02_02_04, see docs/SETUP.md.
+
+version: '3'
+
+vars:
+  SDK_NAME: ti-processor-sdk-rtos-j722s-evm-11_00_00_06
+  SDK_URL: https://dr-download.ti.com/software-development/software-development-kit-sdk/MD-1bSfTnVt5d/11.00.00.06/ti-processor-sdk-rtos-j722s-evm-11_00_00_06.tar.gz
+  SDK_SIZE: '2426003278'        # bytes of the 11.00.00.06 archive on ti.com
+  # TI downloads (SDK archive, compiler installer) go to .downloads/ and are installed to .ti/ in this repository
+  # (both are in .gitignore); nothing is installed to the home directory
+  DL_DIR: '{{ .ROOT_DIR }}/.downloads'
+  TI_DIR: '{{ .ROOT_DIR }}/.ti'
+  # an SDK you already have: SDK_DIR=/path/to/it (otherwise "task firmware:sdk" puts it here)
+  SDK_PATH:
+    sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .SDK_DIR | default (printf "%s/%s" .TI_DIR .SDK_NAME) }}"
+  # directory that contains ti-cgt-c7000_5.0.0.LTS (a compiler you already have: TOOLS=<that directory>)
+  TOOLS_PATH:
+    sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .TOOLS | default .TI_DIR }}"
+  FW_OUT: '{{ .SDK_PATH }}/vision_apps/out/J722S/C7524/FREERTOS/release'
+  FW_OUT_R5F: '{{ .SDK_PATH }}/vision_apps/out/J722S/R5F/FREERTOS/release'
+  # C7x compiler expected by the 11.00 SDK (sdk_builder/tools_path.mak: ti-cgt-c7000_5.0.0.LTS)
+  CGT_VERSION: 5.0.0.LTS
+  CGT_URL: https://dr-download.ti.com/software-development/ide-configuration-compiler-or-debugger/MD-707zYe3Rik/5.0.0.LTS/ti_cgt_c7000_5.0.0.LTS_linux-x64_installer.bin
+  CGT_SIZE: '45498859'
+  # R5F compiler expected by the 11.00 SDK for J722S (sdk_builder/tools_path.mak: ti-cgt-armllvm_3.2.2.LTS), for the main R5F firmware
+  ARMCGT_VERSION: 3.2.2.LTS
+  ARMCGT_URL: https://dr-download.ti.com/software-development/ide-configuration-compiler-or-debugger/MD-ayxs93eZNN/3.2.2.LTS/ti_cgt_armllvm_3.2.2.LTS_linux-x64_installer.bin
+  ARMCGT_SIZE: '203758383'
+  # Debian package of the firmware (task firmware:deb); a release tag v<version> must match PKG_VERSION
+  PKG_NAME: t3-c7x-llm-firmware
+  PKG_VERSION: '{{ .PKG_VERSION | default "0.1.2" }}'
+  PKG_ARCH: arm64
+  DEB_BUILD: '{{ .ROOT_DIR }}/build'
+  DEB_STAGE: '{{ .DEB_BUILD }}/{{ .PKG_NAME }}_{{ .PKG_VERSION }}_{{ .PKG_ARCH }}'
+  DEB_FILE: '{{ .DEB_STAGE }}.deb'
+  DEB_OVERLAY: k3-am67a-t3-gem-o1-c7x-llm
+
+tasks:
+
+  sdk:
+    desc: 'Download TI Processor SDK RTOS 11.00.00.06 (2.4 GB) to .downloads/ and extract it to SDK_DIR (default .ti/{{ .SDK_NAME }}); SDK_TARBALL=path uses an already downloaded .tar.gz'
+    vars:
+      TARBALL:
+        sh: '{{ if .SDK_TARBALL }}cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .SDK_TARBALL }}"{{ end }}'
+    status:
+      - test -d "{{ .SDK_PATH }}/vision_apps"
+    cmds:
+      # the SD card images in the archive are not extracted (the firmware build does not need them); the archive stays in
+      # .downloads/ (delete it to free 2.4 GB)
+      - |
+        set -e
+        DEST="{{ .SDK_PATH }}"; PARENT=$(dirname "$DEST")
+        if [ -e "$DEST" ] && [ -n "$(ls -A "$DEST")" ]; then echo "$DEST exists and is not an SDK (no vision_apps/): remove it or choose another SDK_DIR"; exit 1; fi
+        mkdir -p "$PARENT"
+        TAR="{{ .TARBALL }}"
+        if [ -z "$TAR" ]; then
+          mkdir -p "{{ .DL_DIR }}"; TAR="{{ .DL_DIR }}/{{ .SDK_NAME }}.tar.gz"
+          if [ "$(stat -c %s "$TAR" 2>/dev/null || echo 0)" != "{{ .SDK_SIZE }}" ]; then
+            echo "downloading {{ .SDK_URL }}"
+            echo "  -> $TAR (2.4 GB; run the task again to continue an interrupted download)"
+            curl -fL --retry 5 --retry-delay 5 -C - -o "$TAR.part" "{{ .SDK_URL }}"
+            mv "$TAR.part" "$TAR"
+          fi
+        fi
+        if [ ! -f "$TAR" ]; then echo "SDK_TARBALL not found: $TAR"; exit 1; fi
+        if [ "$(stat -c %s "$TAR")" != "{{ .SDK_SIZE }}" ]; then echo "$TAR: unexpected size (expected {{ .SDK_SIZE }} bytes for {{ .SDK_NAME }})"; exit 1; fi
+        echo "extracting to $DEST (about 3.6 GB) ..."
+        TMP=$(mktemp -d "$PARENT/.sdk-extract.XXXXXX")
+        if ! tar xzf "$TAR" -C "$TMP" --no-same-owner --exclude='*/tisdk-adas-image-*.tar.xz' --exclude='*/boot-adas-*.tar.gz'; then rm -rf "$TMP"; exit 1; fi
+        TOP=$(ls "$TMP")
+        if [ ! -d "$TMP/$TOP/vision_apps" ]; then echo "unexpected archive layout: $TOP"; rm -rf "$TMP"; exit 1; fi
+        rmdir "$DEST" 2>/dev/null || true
+        mv "$TMP/$TOP" "$DEST"; rmdir "$TMP"
+        echo "TI SDK ready: $DEST"
+
+  tools:
+    desc: 'Download the TI C7000 compiler {{ .CGT_VERSION }} (45 MB) and the TI Arm compiler {{ .ARMCGT_VERSION }} for the R5F (204 MB) to .downloads/ and install them to TOOLS (default .ti/)'
+    cmds:
+      - task: tool-install
+        vars: { NAME: 'ti-cgt-c7000_{{ .CGT_VERSION }}', URL: '{{ .CGT_URL }}', SIZE: '{{ .CGT_SIZE }}', BIN: bin/cl7x }
+      - task: tool-install
+        vars: { NAME: 'ti-cgt-armllvm_{{ .ARMCGT_VERSION }}', URL: '{{ .ARMCGT_URL }}', SIZE: '{{ .ARMCGT_SIZE }}', BIN: bin/tiarmclang }
+      # TI Arm Clang 3.2.2 needs libtinfo.so.5, which Ubuntu 24.04 and later no longer ship. Its programs look in ../lib first
+      # (RUNPATH $ORIGIN/../lib), so a link there to the system's libtinfo.so.6 (the same terminfo functions) is enough.
+      - |
+        set -e
+        T="{{ .TOOLS_PATH }}/ti-cgt-armllvm_{{ .ARMCGT_VERSION }}"
+        if ldd "$T/bin/tiarmclang" | grep -q 'libtinfo\.so\.5 => not found'; then
+          L=$(ldconfig -p | awk '/libtinfo\.so\.6 /{ print $NF; exit }')
+          if [ -z "$L" ]; then echo "tiarmclang needs libtinfo.so.5 or libtinfo.so.6 (Ubuntu: sudo apt install libtinfo6)"; exit 1; fi
+          ln -sfn "$L" "$T/lib/libtinfo.so.5"
+          echo "$T/lib/libtinfo.so.5 -> $L"
+        fi
+        "$T/bin/tiarmclang" --version | head -n 1
+
+  tool-install:
+    internal: true
+    label: 'tools:{{ .NAME }}'
+    status:
+      - test -x "{{ .TOOLS_PATH }}/{{ .NAME }}/{{ .BIN }}"
+    cmds:
+      # the same installers and options as TI's sdk_builder/scripts/setup_psdk_rtos.sh
+      - |
+        set -e
+        mkdir -p "{{ .TOOLS_PATH }}" "{{ .DL_DIR }}"
+        BIN="{{ .DL_DIR }}/$(basename "{{ .URL }}")"
+        if [ "$(stat -c %s "$BIN" 2>/dev/null || echo 0)" != "{{ .SIZE }}" ]; then
+          curl -fL --retry 5 --retry-delay 5 -o "$BIN.part" "{{ .URL }}"
+          if [ "$(stat -c %s "$BIN.part")" != "{{ .SIZE }}" ]; then echo "$BIN: unexpected size (expected {{ .SIZE }} bytes)"; rm -f "$BIN.part"; exit 1; fi
+          mv "$BIN.part" "$BIN"
+        fi
+        chmod +x "$BIN"
+        "$BIN" --mode unattended --prefix "{{ .TOOLS_PATH }}"
+        test -x "{{ .TOOLS_PATH }}/{{ .NAME }}/{{ .BIN }}"
+        echo "ready: {{ .TOOLS_PATH }}/{{ .NAME }}"
+
+  patch:
+    desc: 'Apply the patches and copy llm_engine.c into the TI SDK tree (SDK_DIR, default .ti/{{ .SDK_NAME }}; CORES=all|c7x_1|c7x_2)'
+    preconditions:
+      - sh: test -d "{{ .SDK_PATH }}/vision_apps"
+        msg: 'No TI SDK in {{ .SDK_PATH }}: run "task firmware:sdk" to download it, or give the path of yours with SDK_DIR=/path/to/{{ .SDK_NAME }}'
+    cmds:
+      - patches/apply_patches.sh "{{ .SDK_PATH }}" {{ .CORES | default "all" }}
+
+  build:
+    desc: 'Build the firmware (SDK_DIR; TOOLS = directory with ti-cgt-c7000_5.0.0.LTS and ti-cgt-armllvm_3.2.2.LTS, default .ti/; STEP=all|deps|fw, deps are needed once; CORES, default "c7x_1 c7x_2 mcu2_0": c7x_1 = engine on c71_0, c7x_2 = engine on c71_1, mcu2_0 = main R5F)'
+    vars:
+      STEP: '{{ .STEP | default "all" }}'
+      CORES: '{{ .CORES | default "c7x_1 c7x_2 mcu2_0" }}'
+      C7X: '{{ if or (contains "c7x_1" .CORES) (contains "c7x_2" .CORES) }}1{{ end }}'
+      R5F: '{{ if contains "mcu2_0" .CORES }}1{{ end }}'
+    preconditions:
+      - sh: test -d "{{ .SDK_PATH }}/vision_apps"
+        msg: 'No TI SDK in {{ .SDK_PATH }}: run "task firmware:sdk" to download it, or give the path of yours with SDK_DIR=/path/to/{{ .SDK_NAME }}'
+      - sh: test -d "{{ .TOOLS_PATH }}/ti-cgt-c7000_5.0.0.LTS"
+        msg: 'TI C7000 compiler not found: {{ .TOOLS_PATH }}/ti-cgt-c7000_5.0.0.LTS (run "task firmware:tools" to install it, or give TOOLS=<directory that contains it>)'
+      - sh: '{{ if .R5F }}test -d "{{ .TOOLS_PATH }}/ti-cgt-armllvm_{{ .ARMCGT_VERSION }}"{{ else }}true{{ end }}'
+        msg: 'TI Arm compiler not found: {{ .TOOLS_PATH }}/ti-cgt-armllvm_{{ .ARMCGT_VERSION }} (needed for mcu2_0: run "task firmware:tools", or leave mcu2_0 out of CORES)'
+      - sh: 'case "{{ .STEP }}" in all|deps|fw) true;; *) false;; esac'
+        msg: 'STEP must be all, deps or fw'
+    env:
+      # the C7x (C7x_1 runs on core c71_0, C7x_2 on core c71_1) and the main R5F (mcu2_0) are built, each with its own TARGET_COMBOS
+      PSDK_TOOLS_PATH: '{{ .TOOLS_PATH }}'
+      SOC: j722s
+      PROFILE: release
+      BUILD_C7X: '1'
+      BUILD_PTK: 'yes'
+      BUILD_APP_RTOS_LINUX: 'yes'
+      BUILD_TARGET_MODE: 'yes'
+      BUILD_LINUX_MPU: 'no'
+      BUILD_QNX_MPU: 'no'
+      BUILD_EMULATION_MODE: 'no'
+      BUILD_ENABLE_ETHFW: 'no'
+      BUILD_ENABLE_TIDL_RT: 'no'
+      BUILD_CPU_MPU1: 'no'
+      BUILD_CPU_MCU1_0: 'no'
+      BUILD_CPU_MCU2_0: '{{ if .R5F }}yes{{ else }}no{{ end }}'
+      BUILD_CPU_MCU2_1: 'no'
+      BUILD_CPU_C7x_1: '{{ if contains "c7x_1" .CORES }}yes{{ else }}no{{ end }}'
+      BUILD_CPU_C7x_2: '{{ if contains "c7x_2" .CORES }}yes{{ else }}no{{ end }}'
+    cmds:
+      # RTOS_TYPE is normally set by sdk_builder (11.02 needs it, 11.00 ignores it). TISDK_IMAGE: the RTOS SDK defaults to "adas",
+      # the firmware builder to "edgeai"; the board runs the EdgeAI image (only R5F/A53 parts depend on it).
+      # 11.02 reads the tool versions from .component_versions_j722s_env, which TI's setup script normally creates.
+      - |
+        set -e
+        SDK="{{ .SDK_PATH }}"; STEP="{{ .STEP }}"
+        COMMON="-j$(nproc) RTOS_TYPE=freertos TISDK_IMAGE=edgeai"
+        C7X_ARGS="$COMMON TARGET_COMBOS=J722S:FREERTOS:C7524:1:release:CGT7X BUILD_CPU_MCU2_0=no"
+        R5F_ARGS="$COMMON TARGET_COMBOS=J722S:FREERTOS:R5F:1:release:TIARMCGT_LLVM BUILD_C7X=0 BUILD_PTK=no BUILD_CPU_C7x_1=no BUILD_CPU_C7x_2=no"
+        if [ ! -f "$SDK/.component_versions_j722s_env" ] && grep -q component_versions "$SDK/sdk_builder/tools_path.mak"; then
+          make --no-print-directory -C "$SDK/sdk_builder/scripts" SOC=j722s BOARD=j722s_evm get_component_versions > "$SDK/.component_versions_j722s_env"
+        fi
+        run() {   # run <log name> <make arguments...>
+          L="$SDK/build_$1.log"; shift; echo "== $L"
+          if ! make "$@" > "$L" 2>&1; then grep -iE "error|undefined" "$L" | head -20; tail -5 "$L"; exit 1; fi
+        }
+        if [ "$STEP" != fw ]; then
+          {{ if .C7X }}for t in app_utils vxlib tiovx tidl_lib tidl_tiovx_kernels ptk; do run $t -C "$SDK/sdk_builder" $t $C7X_ARGS; done{{ end }}
+          {{ if .R5F }}for t in app_utils tiovx imaging video_io; do run r5f_$t -C "$SDK/sdk_builder" $t $R5F_ARGS; done{{ end }}
+        fi
+        if [ "$STEP" != deps ]; then
+          {{ if .C7X }}run vision_apps -C "$SDK/vision_apps" $C7X_ARGS{{ end }}
+          {{ if .R5F }}run r5f_vision_apps -C "$SDK/vision_apps" $R5F_ARGS{{ end }}
+          for c in {{ .CORES }}; do
+            case $c in mcu2_0) ls -l "{{ .FW_OUT_R5F }}/vx_app_rtos_linux_$c.out";; *) ls -l "{{ .FW_OUT }}/vx_app_rtos_linux_$c.out";; esac
+          done
+        fi
+
+  deb:
+    silent: true
+    desc: 'Build the Debian package {{ .PKG_NAME }} (firmware of both C7x cores and the main R5F, device-tree overlays, board tool c7x-llm) into build/ (FW, FW2, FW3 = paths to vx_app_rtos_linux_c7x_1.out / _c7x_2.out / _mcu2_0.out, default: the output of task firmware:build in SDK_DIR; PKG_VERSION, default {{ .PKG_VERSION }})'
+    vars:
+      FW_PATH:
+        sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .FW | default (printf "%s/vx_app_rtos_linux_c7x_1.out" .FW_OUT) }}"
+      FW2_PATH:
+        sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .FW2 | default (printf "%s/vx_app_rtos_linux_c7x_2.out" .FW_OUT) }}"
+      FW3_PATH:
+        sh: cd "{{ .USER_WORKING_DIR }}" && realpath -m "{{ .FW3 | default (printf "%s/vx_app_rtos_linux_mcu2_0.out" .FW_OUT_R5F) }}"
+    env:
+      # file times clamped to the last commit: the same commit and firmware give a byte-identical package
+      SOURCE_DATE_EPOCH:
+        sh: git log -1 --format=%ct 2>/dev/null || date +%s
+    preconditions:
+      # the three firmwares must come from one build (same engine, same shared-memory layout): all given, or none (the SDK_DIR output)
+      - sh: '[ -z "{{ .FW }}{{ .FW2 }}{{ .FW3 }}" ] || [ -n "{{ .FW }}" -a -n "{{ .FW2 }}" -a -n "{{ .FW3 }}" ]'
+        msg: 'Give FW, FW2 and FW3 together (the three firmwares of one build) or none of them (then the output of task firmware:build is used). To install the package of a release: task board:deb DEB=t3-c7x-llm-firmware_<version>_arm64.deb'
+      - sh: test -f "{{ .FW_PATH }}" && test -f "{{ .FW2_PATH }}" && test -f "{{ .FW3_PATH }}"
+        msg: 'Firmware not found: {{ .FW_PATH }} / {{ .FW2_PATH }} / {{ .FW3_PATH }} (run task firmware:build, or give FW=, FW2= and FW3=, e.g. from a release)'
+      - sh: command -v dpkg-deb && command -v dtc && command -v python3
+        msg: 'dpkg-deb, dtc and python3 are needed (devbox shell has them; Ubuntu/Debian: sudo apt install dpkg device-tree-compiler python3)'
+      - sh: echo "{{ .PKG_VERSION }}" | grep -Eq '^[0-9][A-Za-z0-9.+~-]*$'
+        msg: "Invalid Debian version: '{{ .PKG_VERSION }}'"
+    cmds:
+      - |
+        set -e
+        ST="{{ .DEB_STAGE }}"; LIB="$ST/usr/lib/{{ .PKG_NAME }}"
+        rm -rf "$ST" "{{ .DEB_FILE }}"
+        mkdir -p "$ST/DEBIAN" "$ST/lib/firmware/c7x-llm" "$LIB" "$ST/usr/share/doc/{{ .PKG_NAME }}" "$ST/usr/lib/c7x-llm" "$ST/usr/bin"
+        cp "{{ .FW_PATH }}" "$ST/lib/firmware/c7x-llm/vx_app_rtos_linux_c7x_1.out"
+        cp "{{ .FW2_PATH }}" "$ST/lib/firmware/c7x-llm/vx_app_rtos_linux_c7x_2.out"
+        cp "{{ .FW3_PATH }}" "$ST/lib/firmware/c7x-llm/vx_app_rtos_linux_mcu2_0.out"
+        dtc -q -@ -I dts -O dtb -o "$LIB/{{ .DEB_OVERLAY }}.dtbo" deb/{{ .DEB_OVERLAY }}.dtso
+        cp deb/{{ .DEB_OVERLAY }}.dtso "$LIB/"
+        # weights windows for c7x-llm window 1024|1536 (0x8A0000000 + size = at most the end of DDR at 0x900000000)
+        for w in 1g:1024:0x40000000 1536m:1536:0x60000000; do
+          n={{ .DEB_OVERLAY }}-window-${w%%:*}; mb=${w#*:}; mb=${mb%%:*}
+          sed -e "s/@MB@/$mb/g" -e "s/@SIZE@/${w##*:}/" deb/{{ .DEB_OVERLAY }}-window.dtso.in > "$LIB/$n.dtso"
+          dtc -q -@ -I dts -O dtb -o "$LIB/$n.dtbo" "$LIB/$n.dtso"
+        done
+        # board tool: /usr/bin/c7x-llm (standard library only; reads the model list of packages.t3gemstone.org/llm-models)
+        sed -e "s/@PKG_VERSION@/{{ .PKG_VERSION }}/" ../board/cli/c7x_llm.py > "$ST/usr/lib/c7x-llm/c7x_llm.py"
+        cp ../board/cli/bpe.py "$ST/usr/lib/c7x-llm/"
+        ln -s ../lib/c7x-llm/c7x_llm.py "$ST/usr/bin/c7x-llm"
+        cp deb/copyright "$ST/usr/share/doc/{{ .PKG_NAME }}/copyright"
+        # Installed-Size in KiB from the file sizes only (each rounded up, as dpkg-gencontrol does), so that it is reproducible
+        size=$(cd "$ST" && find lib usr -type f -printf '%s\n' | awk '{ kib += int(($1 + 1023) / 1024) } END { print kib + 0 }')
+        sed -e "s/@PACKAGE@/{{ .PKG_NAME }}/" -e "s/@VERSION@/{{ .PKG_VERSION }}/" -e "s/@ARCH@/{{ .PKG_ARCH }}/" \
+            -e "s/@INSTALLED_SIZE@/$size/" deb/control.in > "$ST/DEBIAN/control"
+        cp deb/postinst deb/postrm deb/triggers "$ST/DEBIAN/"
+        find "$ST" -type d -exec chmod 0755 {} +
+        find "$ST" -type f -exec chmod 0644 {} +
+        chmod 0755 "$ST/DEBIAN/postinst" "$ST/DEBIAN/postrm" "$ST/usr/lib/c7x-llm/c7x_llm.py"
+        find "$ST" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+        # xz instead of Ubuntu's zstd default, so that older dpkg and repository tools can read the package too
+        dpkg-deb --root-owner-group -Zxz --build "$ST" "{{ .DEB_FILE }}"
+        dpkg-deb --info "{{ .DEB_FILE }}" | sed -n '/Package:/,/Description:/p'
+        dpkg-deb --contents "{{ .DEB_FILE }}"
+        C=$(dpkg-deb --contents "{{ .DEB_FILE }}")
+        for p in lib/firmware/c7x-llm/vx_app_rtos_linux_c7x_1.out lib/firmware/c7x-llm/vx_app_rtos_linux_c7x_2.out lib/firmware/c7x-llm/vx_app_rtos_linux_mcu2_0.out \
+                 usr/lib/{{ .PKG_NAME }}/{{ .DEB_OVERLAY }}.dtbo usr/lib/{{ .PKG_NAME }}/{{ .DEB_OVERLAY }}-window-1g.dtbo usr/lib/{{ .PKG_NAME }}/{{ .DEB_OVERLAY }}-window-1536m.dtbo \
+                 usr/lib/c7x-llm/c7x_llm.py usr/lib/c7x-llm/bpe.py; do
+          echo "$C" | grep -q " \./$p\$" || { echo "missing in the package: $p"; exit 1; }
+        done
+        echo "$C" | grep -q ' \./usr/bin/c7x-llm -> \.\./lib/c7x-llm/c7x_llm\.py$' || { echo "missing in the package: usr/bin/c7x-llm"; exit 1; }
+        python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" "$ST/usr/lib/c7x-llm/c7x_llm.py" "$ST/usr/lib/c7x-llm/bpe.py"
+        grep -q "^VERSION = '{{ .PKG_VERSION }}'" "$ST/usr/lib/c7x-llm/c7x_llm.py" || { echo "c7x_llm.py: version not set"; exit 1; }
+        cmp "{{ .FW_PATH }}" "$ST/lib/firmware/c7x-llm/vx_app_rtos_linux_c7x_1.out"
+        cmp "{{ .FW2_PATH }}" "$ST/lib/firmware/c7x-llm/vx_app_rtos_linux_c7x_2.out"
+        cmp "{{ .FW3_PATH }}" "$ST/lib/firmware/c7x-llm/vx_app_rtos_linux_mcu2_0.out"
+        # each image must be linked for its own core (c71_0 at 0xAD100000, c71_1 at 0xB1100000, main R5F at 0xA2100000)
+        # (a loadable ELF segment at that address; read with python, so that no binutils are needed)
+        linked_at() { python3 -c '
+        import struct, sys
+        d = open(sys.argv[1], "rb").read(); a = int(sys.argv[2], 16); e = "<" if d[5] == 1 else ">"
+        if d[4] == 2: off, ent, n, f = struct.unpack_from(e + "Q", d, 0x20)[0], *struct.unpack_from(e + "HH", d, 0x36), e + "I12xQQ"
+        else: off, ent, n, f = struct.unpack_from(e + "I", d, 0x1C)[0], *struct.unpack_from(e + "HH", d, 0x2A), e + "I4xII"
+        segs = [struct.unpack_from(f, d, off + i * ent) for i in range(n)]
+        sys.exit(0 if d[:4] == b"\x7fELF" and any(t == 1 and a in (v, p) for t, v, p in segs) else 1)' "$1" "$2"; }
+        linked_at "{{ .FW3_PATH }}" 0xa2100000 || { echo "{{ .FW3_PATH }} is not linked for the main R5F"; exit 1; }
+        linked_at "{{ .FW_PATH }}" 0xad100000 || { echo "{{ .FW_PATH }} is not linked for c71_0"; exit 1; }
+        linked_at "{{ .FW2_PATH }}" 0xb1100000 || { echo "{{ .FW2_PATH }} is not linked for c71_1"; exit 1; }
+        echo "OK: {{ .DEB_FILE }}"
+
+  deploy:
+    desc: 'Build the Debian package (task firmware:deb, same FW, FW2, FW3 and PKG_VERSION) and install it on the board (task board:deb, reboots it): both C7x cores and the main R5F run the built firmware, as with the package of a release'
+    cmds:
+      - task: deb
+      - task: :board:deb
+        vars:
+          DEB: '{{ .DEB_FILE }}'

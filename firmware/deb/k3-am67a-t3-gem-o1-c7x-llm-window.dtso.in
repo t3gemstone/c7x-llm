@@ -1,0 +1,17 @@
+// T3 Foundation Gemstone Project [t3gemstone.org]
+// Copyright (C) 2026 T3 Foundation - https://www.t3vakfi.org
+// SPDX-License-Identifier: Apache-2.0
+//
+// Weights window of the c7x-llm engine: @MB@ MB at 0x8A0000000 instead of the 512 MB of the Edge AI overlay
+// (k3-am67a-t3-gem-o1-edgeai-apps.dtbo), whose vision_apps_shared-memories node it resizes; Linux has that much less RAM.
+// Enabled by "c7x-llm window @MB@" (after the Edge AI overlay in uEnv.txt). It targets /reserved-memory, which the board's
+// device tree always has, so it applies even in the wrong order (then the Edge AI overlay sets 512 MB again).
+/dts-v1/;
+/plugin/;
+
+&{/reserved-memory} {
+	vision_apps_shared-memories {
+		compatible = "dma-heap-carveout";
+		reg = <0x00000008 0xa0000000 0x00000000 @SIZE@>;
+	};
+};

@@ -1,0 +1,23 @@
+// T3 Foundation Gemstone Project [t3gemstone.org]
+// Copyright (C) 2026 T3 Foundation - https://www.t3vakfi.org
+// SPDX-License-Identifier: Apache-2.0
+//
+// Makes the remoteproc driver load the c7x-llm firmware of this package on both C7x cores (c71_0, c71_1:
+// the LLM engine) and on the main R5F (the vision_apps R5F firmware of the same TI SDK, which the C7x
+// firmware needs: it waits for every IPC core at start-up), instead of the j722s-*-fw files of the board
+// image or of t3-edgeai-firmware. Only these properties of the base device tree change; the memory
+// carveouts come from the Edge AI overlay (k3-am67a-t3-gem-o1-edgeai-apps*.dtbo), applied as well.
+/dts-v1/;
+/plugin/;
+
+&c7x_0 {
+	firmware-name = "c7x-llm/vx_app_rtos_linux_c7x_1.out";
+};
+
+&c7x_1 {
+	firmware-name = "c7x-llm/vx_app_rtos_linux_c7x_2.out";
+};
+
+&main_r5fss0_core0 {
+	firmware-name = "c7x-llm/vx_app_rtos_linux_mcu2_0.out";
+};
