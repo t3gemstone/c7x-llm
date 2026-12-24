@@ -577,6 +577,33 @@ def pick_core(a, devs):
     raise Error('both C7x cores are in use (pids %s)' % ', '.join(str(lock_holder(c) or '?') for c in sorted(devs)))
 
 
+def check_prompt(text):
+    # stdin and argv can contain surrogate escapes for incomplete input bytes.
+    try:
+        text.encode('utf-8')
+    except UnicodeEncodeError:
+        raise Error('Invalid UTF-8 input. Set the terminal to UTF-8 and retype the line.') from None
+    return text
+
+
+def read_prompt(label):
+    # Linux serial consoles may erase only the last byte of a UTF-8 character.
+    import termios
+    iutf8 = getattr(termios, 'IUTF8', 0x4000)  # Linux asm-generic/termbits.h
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    change = not (original[0] & iutf8)
+    if change:
+        attrs = original.copy()
+        attrs[0] |= iutf8
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    try:
+        return check_prompt(input(label))
+    finally:
+        if change:
+            termios.tcsetattr(fd, termios.TCSANOW, original)
+
+
 def run(a):
     m = resolve(a, a.model)
     tok, typ, system, eos = finish_model(a, m)
@@ -597,6 +624,7 @@ def run(a):
         def out(s): sys.stdout.write(s); sys.stdout.flush()
         c = Chat(eng, tok, system, ctx, a.max_tokens, eos) if chat else None
         if prompt is not None:                                       # one answer
+            check_prompt(prompt)
             with Stop() as st:
                 toks, sec = c.ask(prompt.strip(), out, st) if chat else complete(eng, tok, prompt, ctx, a.max_tokens, eos, out, st)
             print(flush=True)
@@ -605,8 +633,10 @@ def run(a):
         print('%s on C7x core %d (%s), context %d tokens. Empty line or Ctrl-D: exit; /new: new %s; Ctrl-C stops an answer.' %
               (m['label'] + ('' if chat else ' (text completion)'), core, CORE_NAMES[core], ctx, 'conversation' if chat else 'text'), file=sys.stderr)
         while True:
-            try: q = input('\n> ' if chat else '\ntext> ')
+            try: q = read_prompt('\n> ' if chat else '\ntext> ')
             except (EOFError, KeyboardInterrupt): print(); break
+            except Error as e:
+                warn(str(e)); continue
             if not q.strip() or q.strip() in ('/exit', '/quit'): break
             if q.strip() == '/new':
                 if c: c.new()
