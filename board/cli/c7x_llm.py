@@ -342,7 +342,8 @@ def lock_holder(core):
 
 class Engine:
     """client of the llm.engine RPMsg service of one C7x core (firmware/llm_engine.c)"""
-    def __init__(self, core, dev):
+    def __init__(self, core, dev, prefill=1):
+        self.feed_cmd = {1: 1, 4: 11, 8: 12, 16: 13, 'shared': 14}[prefill]
         self.core, self.fd = core, os.open(dev, os.O_RDWR)
 
     def call(self, cmd, words, timeout=120):
@@ -358,7 +359,9 @@ class Engine:
 
     def feed(self, ids):
         for i in range(0, len(ids), 100):
-            ch = ids[i:i + 100]; r = self.call(1, [len(ch)] + ch)
+            ch = ids[i:i + 100]; r = self.call(self.feed_cmd, [len(ch)] + ch)
+            if self.feed_cmd != 1 and r[0] == 0xFFFFFFFE:
+                raise Error('this firmware does not support the requested prefill size')
             if r[0] != len(ch): raise Error('C7x core %d took %d of %d tokens' % (self.core, r[0], len(ch)))
 
     def generate(self, n, eos):
@@ -591,7 +594,7 @@ def run(a):
             core, lk = pick_core(a, engine_devs())
             if loaded_model(blob) != m['label']: raise Error('another model was loaded in the meantime')
         ctx = trace_info(core)[0] or 1024
-        eng = Engine(core, devs[core])
+        eng = Engine(core, devs[core], a.prefill)
         chat = typ == 'chat'
         prompt = ' '.join(a.prompt) if a.prompt else (sys.stdin.read() if not sys.stdin.isatty() else None)
         def out(s): sys.stdout.write(s); sys.stdout.flush()
@@ -723,6 +726,12 @@ def main():
     q.add_argument('--system', help='system prompt (chat models)')
     q.add_argument('--tokenizer', help='tokenizer.json for a model file (default: <model>_tokenizer.json or tokenizer.json next to it)')
     q.add_argument('--type', choices=('chat', 'text'), help='chat (Instruct models) or text completion (base models); default: from the model')
+    batches = q.add_mutually_exclusive_group()
+    batches.add_argument('--prefill-attn', dest='prefill', action='store_const', const='shared', default=1,
+                         help='up to 16 rows with shared causal attention on supported models')
+    for size in (4, 8, 16):
+        batches.add_argument('--prefill%d' % size, dest='prefill', action='store_const', const=size,
+                             default=1, help='experimental prompt batching (requires matching firmware)')
     q.add_argument('--max-tokens', type=int, default=512, help='longest answer in tokens (default 512)')
     q.add_argument('-v', '--verbose', action='store_true', help='print the speed after a one-prompt answer')
     q = sp.add_parser('load', parents=[u], help='load a model into the weights window')

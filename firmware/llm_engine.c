@@ -78,8 +78,8 @@ typedef struct { uint16_t blkIdx[32]; EngChCtx *channelContext[32]; } EngCtx;
 #define L2_TR     (L2B + 0x1F0000)
 
 static uint8_t gEngStack[96 * 1024] __attribute__((section(".bss:taskStackSection"))) __attribute__((aligned(8192)));
-static uint8_t gHnd[2][16][8192] __attribute__((aligned(128)));
-static uint8_t gHndOk[2][16];
+static uint8_t gHnd[8][16][8192] __attribute__((aligned(128)));
+static uint8_t gHndOk[8][16];
 static uint64_t gClk = 1000000000ull;
 static float gInvFreq[64];
 static uint64_t gLayerOff[MAX_L], gEmbOff, gFnOff, gEnd;
@@ -150,14 +150,20 @@ static void engCopy(const uint8_t *src, uint8_t *dst, uint32_t bytes)    /* byte
 }
 
 /* ---------- GEMM handles per (shape, shift) ---------- */
+static inline uint32_t decoderRows(int shape)
+{
+    return shape < 2 ? 1u : (2u << (shape / 2));
+}
+
 static uint8_t *getHandle(int shape, uint32_t sh)
 {
-    uint32_t K = shape ? gFF : gD, N = shape ? gNbD : 128u;
+    /* Shapes 0/1 are decode, 2/3 have four rows and 4/5 have eight, 6/7 have sixteen. */
+    uint32_t K = (shape & 1) ? gFF : gD, N = (shape & 1) ? gNbD : 128u, M = decoderRows(shape);
     if (sh > 15u) sh = 15u;
     if (!gHndOk[shape][sh]) {
-        MMALIB_bufParams3D_t a = { MMALIB_INT8, K, 1, (int32_t)K, 1, (int32_t)K };
+        MMALIB_bufParams3D_t a = { MMALIB_INT8, K, M, (int32_t)K, 1, (int32_t)(K * M) };
         MMALIB_bufParams3D_t b = { MMALIB_INT8, N, K, (int32_t)N, 1, (int32_t)(K * N) };
-        MMALIB_bufParams3D_t c = { MMALIB_INT8, N, 1, (int32_t)N, 1, (int32_t)N };
+        MMALIB_bufParams3D_t c = { MMALIB_INT8, N, M, (int32_t)N, 1, (int32_t)(N * M) };
         MMALIB_LINALG_matrixMatrixMultiply_ixX_ixX_oxX_InitArgs ia; MMALIB_STATUS st;
         memset(&ia, 0, sizeof(ia));
         ia.funcStyle = MMALIB_FUNCTION_OPTIMIZED; ia.shift = (int32_t)sh; ia.activationType = MMALIB_SATURATION; ia.pSatMax = 127; ia.pSatMin = -128;
@@ -171,8 +177,14 @@ static uint8_t *getHandle(int shape, uint32_t sh)
     return gHnd[shape][sh];
 }
 
+static void deqRow(const int8_t *restrict o8, const float *restrict b, float sc, float *restrict dst, uint32_t n, int add)
+{
+    uint32_t c; __float8 vs = (__float8)(sc);
+    if (add) for (c = 0; c < n; c += 8) *(__float8 *)(dst + c) += __convert_float8(__convert_int8(*(const char8 *)(o8 + c))) * vs * *(const __float8 *)(b + c);
+    else     for (c = 0; c < n; c += 8) *(__float8 *)(dst + c)  = __convert_float8(__convert_int8(*(const char8 *)(o8 + c))) * vs * *(const __float8 *)(b + c);
+}
 /* y[N] (float) = dequant(A8 * W) ; W = tiled blob: nb tiles of (K+5) rows x nblk bytes: [K rows int8][4 rows: float b[nblk]][1 row: shift in byte 0] */
-static int engLinear(int shape, const int8_t *A, float sa, const uint8_t *W, uint32_t K, uint32_t N, uint32_t nblk, float *outF)
+static int engLinearRows(int shape, const int8_t *A, const float *scales, const uint8_t *W, uint32_t K, uint32_t N, uint32_t nblk, float *outF)
 {
     uint32_t nb = N / nblk, tileBytes = (K + 5u) * nblk, j, c;
     uint8_t *buf[2]; uint64_t t0 = __TSC;
@@ -183,13 +195,28 @@ static int engLinear(int shape, const int8_t *A, float sa, const uint8_t *W, uin
         if (engDmaWait()) return -2;
         if (j + 1 < nb) { if (engDmaStartI(W + (size_t)(j + 1) * tileBytes, buf[(j + 1) & 1], nblk, K + 5u, K * nblk, 5u * nblk)) return -3; }
         t = buf[j & 1]; sh = t[(size_t)(K + 4u) * nblk];
-        h = getHandle(shape, sh); if (!h) return -4;
+        h = getHandle(shape, sh);
+        if (!h) { if (j + 1 < nb) engDmaWait(); return -4; }
         MMALIB_LINALG_matrixMatrixMultiply_ixX_ixX_oxX_exec(h, A, t, L2_C8);
-        scale = sa * (float)(1u << (sh > 15u ? 15u : sh)); b = (const float *)(t + (size_t)K * nblk);
+        b = (const float *)(t + (size_t)K * nblk);
+        if (shape >= 2) {
+            uint32_t r;
+            for (r = 0; r < decoderRows(shape); r++) {
+                scale = scales[r] * (float)(1u << (sh > 15u ? 15u : sh));
+                deqRow((const int8_t *)L2_C8 + r * nblk, b, scale, outF + r * N + j * nblk, nblk, 0);
+            }
+            continue;
+        }
+        scale = scales[0] * (float)(1u << (sh > 15u ? 15u : sh));
         for (c = 0; c < nblk; c++) outF[j * nblk + c] = (float)((int8_t *)L2_C8)[c] * scale * b[c];
     }
     gPh[0] += __TSC - t0;
     return 0;
+}
+
+static int engLinear(int shape, const int8_t *A, float sa, const uint8_t *W, uint32_t K, uint32_t N, uint32_t nblk, float *outF)
+{
+    return engLinearRows(shape, A, &sa, W, K, N, nblk, outF);
 }
 
 /* ---------- float helpers ---------- */
@@ -245,13 +272,32 @@ static void dbgDump(uint32_t slot, const float *p, uint32_t n)
 /* ---------- attention of the current token over positions 0..pos (K/V streamed from the DDR cache in chunks) ----------
  * vectorised: head dim multiple of 64, all rows 32-byte aligned; F_P rows (stride gTmax, multiple of 8) are padded to 8 */
 static inline float hsum8(__float8 v) { float t[8] __attribute__((aligned(32))); *(__float8 *)t = v; return ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7])); }
-static void engAttention(uint32_t l, uint32_t pos)
+static inline void causalSoftmax(float *sc, uint32_t T)
 {
-    const uint32_t T = pos + 1u, T8 = (T + 7u) & ~7u, HD = gHD, KVD = gKVD, grp = gNH / gNKV;
-    const uint8_t *kSrc = KVBASE + (size_t)l * 2u * gTmax * gKvRow, *vSrc = kSrc + (size_t)gTmax * gKvRow;
+    const uint32_t T8 = (T + 7u) & ~7u;
+    uint32_t t;
     const __float8 vlog2e = (__float8)(1.4426950409f), vmagic = (__float8)(12582912.0f), vone = (__float8)(1.0f);
     const __float8 c1 = (__float8)(0.6931472f), c2 = (__float8)(0.2402265f), c3 = (__float8)(0.0555041f), c4 = (__float8)(0.0096181f), c5 = (__float8)(0.0013333f);
     const __float8 lo = (__float8)(-80.0f);
+    float mx, inv; __float8 vm = (__float8)(-1e30f), vs = (__float8)(0.0f), vmx;
+    for (t = T; t < T8; t++) sc[t] = -1e30f;         /* padding -> exp ~ 0 */
+    for (t = 0; t < T8; t += 8) vm = __max(vm, *(const __float8 *)(sc + t));
+    { float m8[8]; uint32_t k; *(__float8 *)m8 = vm; mx = m8[0]; for (k = 1; k < 8; k++) if (m8[k] > mx) mx = m8[k]; }
+    vmx = (__float8)(mx);
+    for (t = 0; t < T8; t += 8) {
+        __float8 z = *(const __float8 *)(sc + t) - vmx, tt, r, f, e; __int8 ni;
+        z = __max(z, lo); tt = z * vlog2e; r = (tt + vmagic) - vmagic; f = tt - r; ni = __float_to_int(r);
+        e = vone + f * (c1 + f * (c2 + f * (c3 + f * (c4 + f * c5))));
+        e = __as_float8((__as_int8(e)) + (ni << 23));
+        *(__float8 *)(sc + t) = e; vs += e;
+    }
+    inv = 1.0f / hsum8(vs); vmx = (__float8)(inv);
+    for (t = 0; t < T8; t += 8) *(__float8 *)(sc + t) = *(const __float8 *)(sc + t) * vmx;
+}
+static void engAttention(uint32_t l, uint32_t pos)
+{
+    const uint32_t T = pos + 1u, HD = gHD, KVD = gKVD, grp = gNH / gNKV;
+    const uint8_t *kSrc = KVBASE + (size_t)l * 2u * gTmax * gKvRow, *vSrc = kSrc + (size_t)gTmax * gKvRow;
     uint32_t c0, cn, h, t, i; uint64_t t0;
     for (c0 = 0; c0 < T; c0 += gKvCh) {                  /* scores q.k / sqrt(hd) */
         cn = T - c0 < gKvCh ? T - c0 : gKvCh;
@@ -269,20 +315,7 @@ static void engAttention(uint32_t l, uint32_t pos)
     }
     t0 = __TSC;
     for (h = 0; h < gNH; h++) {                          /* softmax (vector exp, same polynomial as siluMulVec) */
-        float *sc = F_P + (size_t)h * gTmax, mx, inv; __float8 vm = (__float8)(-1e30f), vs = (__float8)(0.0f), vmx;
-        for (t = T; t < T8; t++) sc[t] = -1e30f;         /* padding -> exp ~ 0 */
-        for (t = 0; t < T8; t += 8) vm = __max(vm, *(const __float8 *)(sc + t));
-        { float m8[8]; uint32_t k; *(__float8 *)m8 = vm; mx = m8[0]; for (k = 1; k < 8; k++) if (m8[k] > mx) mx = m8[k]; }
-        vmx = (__float8)(mx);
-        for (t = 0; t < T8; t += 8) {
-            __float8 z = *(const __float8 *)(sc + t) - vmx, tt, r, f, e; __int8 ni;
-            z = __max(z, lo); tt = z * vlog2e; r = (tt + vmagic) - vmagic; f = tt - r; ni = __float_to_int(r);
-            e = vone + f * (c1 + f * (c2 + f * (c3 + f * (c4 + f * c5))));
-            e = __as_float8((__as_int8(e)) + (ni << 23));
-            *(__float8 *)(sc + t) = e; vs += e;
-        }
-        inv = 1.0f / hsum8(vs); vmx = (__float8)(inv);
-        for (t = 0; t < T8; t += 8) *(__float8 *)(sc + t) = *(const __float8 *)(sc + t) * vmx;
+        causalSoftmax(F_P + (size_t)h * gTmax, T);
     }
     for (i = 0; i < gD; i += 8) *(__float8 *)(F_ATT + i) = (__float8)(0.0f);
     gPh[1] += __TSC - t0;
@@ -309,66 +342,39 @@ static void engAttention(uint32_t l, uint32_t pos)
     }
 }
 
-/* ---------- one decode step ---------- */
-static void engForward(uint32_t token, uint32_t pos, int wantLogits, uint32_t *outTok, float *outScore)
+static void appendKV(float *qkv, uint32_t l, uint32_t pos, const float *bias, const float *cosv, const float *sinv)
 {
-    const uint32_t D = gD, FF = gFF, HD = gHD, KVD = gKVD, QKV = gQKV, half = gHD / 2u;
-    const size_t tD = (size_t)(D + 5u) * 128u;            /* bytes of one 128-column tile with K = D */
-    uint32_t l, i, h, c;
-    int8_t *A = (int8_t *)L2_A; float sa; float cosv[64], sinv[64];
+    const uint32_t D = gD, HD = gHD, KVD = gKVD, QKV = gQKV, half = gHD / 2u;
+    uint32_t i, h;
     uint64_t t0;
-    /* embedding input: column `token` of the int8 embed tiles, dequantised */
-    {
-        uint32_t tile = token / 128u, col = token % 128u; const uint8_t *tb = BLOB + gEmbOff + (size_t)tile * tD;
-        float b = ((const float *)(tb + (size_t)D * 128u))[col];
-        for (i = 0; i < D; i++) F_X[i] = (float)(int8_t)tb[(size_t)i * 128u + col] * b;
+    t0 = __TSC;
+    for (i = 0; i < QKV; i++) qkv[i] += bias[i];
+    for (h = 0; h < gNH + gNKV; h++) {                   /* RoPE (rotate_half) on q and k */
+        float *p = qkv + h * HD;
+        for (i = 0; i < half; i++) { float x0 = p[i], x1 = p[i + half]; p[i] = x0 * cosv[i] - x1 * sinv[i]; p[i + half] = x1 * cosv[i] + x0 * sinv[i]; }
     }
-    dbgDump(0, F_X, 16);
-    for (i = 0; i < half; i++) { float ang = (float)pos * gInvFreq[i]; cosv[i] = cosf(ang); sinv[i] = sinf(ang); }
-    for (l = 0; l < gNL; l++) {
-        /* layer = [qkv tiles][o tiles][gate|up tiles][down tiles][qkv bias | norm1 | norm2 (float)] */
-        const uint8_t *qkvT = BLOB + gLayerOff[l], *oT = qkvT + (size_t)(QKV / 128u) * tD, *guT = oT + (size_t)(D / 128u) * tD,
-                      *dnT = guT + (size_t)(2u * FF / 128u) * tD;
-        const uint8_t *parG = dnT + (size_t)(D / gNbD) * (FF + 5u) * gNbD;
-        const float *bias, *n1, *n2;
-        engCopy(parG, L2_PAR, (QKV + 2u * D) * 4u);
-        bias = (const float *)L2_PAR; n1 = bias + QKV; n2 = n1 + D;
-        /* attention block */
-        t0 = __TSC; rmsnorm(F_X, n1, F_H, D); sa = quantVec(F_H, D, A); gPh[3] += __TSC - t0;
-        if (l == 0) { dbgDump(1, F_H, 16); }
-        engLinear(0, A, sa, qkvT, D, QKV, 128u, F_QKV);
-        if (l == 0) { dbgDump(2, F_QKV, 16); dbgDump(3, F_QKV + D, 16); dbgDump(4, F_QKV + D + KVD, 16); }
-        t0 = __TSC;
-        for (i = 0; i < QKV; i++) F_QKV[i] += bias[i];
-        for (h = 0; h < gNH + gNKV; h++) {                   /* RoPE (rotate_half) on q and k */
-            float *p = F_QKV + h * HD;
-            for (i = 0; i < half; i++) { float x0 = p[i], x1 = p[i + half]; p[i] = x0 * cosv[i] - x1 * sinv[i]; p[i + half] = x1 * cosv[i] + x0 * sinv[i]; }
-        }
-        {   /* append k,v to the KV cache (DDR) */
-            float *kd = (float *)(KVBASE + ((size_t)l * 2u * gTmax + pos) * gKvRow), *vd = (float *)(KVBASE + (((size_t)l * 2u + 1u) * gTmax + pos) * gKvRow);
-            for (i = 0; i < KVD; i++) { kd[i] = F_QKV[D + i]; vd[i] = F_QKV[D + KVD + i]; }
-            CacheP_wbInv(kd, gKvRow, CacheP_TYPE_L1D); CacheP_wbInv(vd, gKvRow, CacheP_TYPE_L1D);
-        }
-        gPh[4] += __TSC - t0;
-        engAttention(l, pos);
-        t0 = __TSC; sa = quantVec(F_ATT, D, A); gPh[3] += __TSC - t0;
-        engLinear(0, A, sa, oT, D, D, 128u, F_Y);
-        for (i = 0; i < D; i++) F_X[i] += F_Y[i];
-        if (l == 0) { dbgDump(5, F_ATT, 16); dbgDump(6, F_X, 16); }
-        /* MLP block */
-        t0 = __TSC; rmsnorm(F_X, n2, F_H, D); sa = quantVec(F_H, D, A); gPh[3] += __TSC - t0;
-        engLinear(0, A, sa, guT, D, 2u * FF, 128u, F_Y);
-        t0 = __TSC;
-        siluMulVec(F_Y, F_Y + FF, F_ACT, FF);
-        sa = quantVec(F_ACT, FF, A); gPh[5] += __TSC - t0;
-        if (l == 0) { dbgDump(7, F_ACT, 16); }
-        engLinear(1, A, sa, dnT, FF, D, gNbD, F_Y);
-        for (i = 0; i < D; i++) F_X[i] += F_Y[i];
-        if (l == 0) { dbgDump(8, F_Y, 16); dbgDump(9, F_X, 16); }
-        if (l == 1) dbgDump(10, F_X, 16);
-        if (l == gNL - 1u) dbgDump(11, F_X, 16);
+    {   /* append k,v to the KV cache (DDR) */
+        float *kd = (float *)(KVBASE + ((size_t)l * 2u * gTmax + pos) * gKvRow), *vd = (float *)(KVBASE + (((size_t)l * 2u + 1u) * gTmax + pos) * gKvRow);
+        for (i = 0; i < KVD; i++) { kd[i] = qkv[D + i]; vd[i] = qkv[D + KVD + i]; }
+        CacheP_wbInv(kd, gKvRow, CacheP_TYPE_L1D); CacheP_wbInv(vd, gKvRow, CacheP_TYPE_L1D);
     }
-    if (!wantLogits) return;
+    gPh[4] += __TSC - t0;
+}
+
+static void appendAndAttend(uint32_t l, uint32_t pos, const float *bias, const float *cosv, const float *sinv)
+{
+    appendKV(F_QKV, l, pos, bias, cosv, sinv);
+    engAttention(l, pos);
+}
+
+static void engHead(uint32_t *outTok, float *outScore)
+{
+    const uint32_t D = gD;
+    const size_t tD = (size_t)(D + 5u) * 128u;
+    uint32_t i, c;
+    uint64_t t0;
+    int8_t *A = (int8_t *)L2_A;
+    float sa;
     /* final norm + lm_head (tied embedding, int8 tiles) */
     {
         const float *fn = (const float *)(BLOB + gFnOff); float *xf = F_H, *xn = F_ATT; int8_t *Aq = A; uint32_t nb = gV / 128u, j, ncand = 0, minI = 0, k;
@@ -412,6 +418,214 @@ static void engForward(uint32_t token, uint32_t pos, int wantLogits, uint32_t *o
         }
         gPh[7] += __TSC - t0;
     }
+}
+
+/* ---------- one decode step ---------- */
+static void engForward(uint32_t token, uint32_t pos, int wantLogits, uint32_t *outTok, float *outScore)
+{
+    const uint32_t D = gD, FF = gFF, KVD = gKVD, QKV = gQKV, half = gHD / 2u;
+    const size_t tD = (size_t)(D + 5u) * 128u;            /* bytes of one 128-column tile with K = D */
+    uint32_t l, i;
+    int8_t *A = (int8_t *)L2_A; float sa; float cosv[64], sinv[64];
+    uint64_t t0;
+    /* embedding input: column `token` of the int8 embed tiles, dequantised */
+    {
+        uint32_t tile = token / 128u, col = token % 128u; const uint8_t *tb = BLOB + gEmbOff + (size_t)tile * tD;
+        float b = ((const float *)(tb + (size_t)D * 128u))[col];
+        for (i = 0; i < D; i++) F_X[i] = (float)(int8_t)tb[(size_t)i * 128u + col] * b;
+    }
+    dbgDump(0, F_X, 16);
+    for (i = 0; i < half; i++) { float ang = (float)pos * gInvFreq[i]; cosv[i] = cosf(ang); sinv[i] = sinf(ang); }
+    for (l = 0; l < gNL; l++) {
+        /* layer = [qkv tiles][o tiles][gate|up tiles][down tiles][qkv bias | norm1 | norm2 (float)] */
+        const uint8_t *qkvT = BLOB + gLayerOff[l], *oT = qkvT + (size_t)(QKV / 128u) * tD, *guT = oT + (size_t)(D / 128u) * tD,
+                      *dnT = guT + (size_t)(2u * FF / 128u) * tD;
+        const uint8_t *parG = dnT + (size_t)(D / gNbD) * (FF + 5u) * gNbD;
+        const float *bias, *n1, *n2;
+        engCopy(parG, L2_PAR, (QKV + 2u * D) * 4u);
+        bias = (const float *)L2_PAR; n1 = bias + QKV; n2 = n1 + D;
+        /* attention block */
+        t0 = __TSC; rmsnorm(F_X, n1, F_H, D); sa = quantVec(F_H, D, A); gPh[3] += __TSC - t0;
+        if (l == 0) { dbgDump(1, F_H, 16); }
+        engLinear(0, A, sa, qkvT, D, QKV, 128u, F_QKV);
+        if (l == 0) { dbgDump(2, F_QKV, 16); dbgDump(3, F_QKV + D, 16); dbgDump(4, F_QKV + D + KVD, 16); }
+        appendAndAttend(l, pos, bias, cosv, sinv);
+        t0 = __TSC; sa = quantVec(F_ATT, D, A); gPh[3] += __TSC - t0;
+        engLinear(0, A, sa, oT, D, D, 128u, F_Y);
+        for (i = 0; i < D; i++) F_X[i] += F_Y[i];
+        if (l == 0) { dbgDump(5, F_ATT, 16); dbgDump(6, F_X, 16); }
+        /* MLP block */
+        t0 = __TSC; rmsnorm(F_X, n2, F_H, D); sa = quantVec(F_H, D, A); gPh[3] += __TSC - t0;
+        engLinear(0, A, sa, guT, D, 2u * FF, 128u, F_Y);
+        t0 = __TSC;
+        siluMulVec(F_Y, F_Y + FF, F_ACT, FF);
+        sa = quantVec(F_ACT, FF, A); gPh[5] += __TSC - t0;
+        if (l == 0) { dbgDump(7, F_ACT, 16); }
+        engLinear(1, A, sa, dnT, FF, D, gNbD, F_Y);
+        for (i = 0; i < D; i++) F_X[i] += F_Y[i];
+        if (l == 0) { dbgDump(8, F_Y, 16); dbgDump(9, F_X, 16); }
+        if (l == 1) dbgDump(10, F_X, 16);
+        if (l == gNL - 1u) dbgDump(11, F_X, 16);
+    }
+    if (wantLogits) engHead(outTok, outScore);
+}
+
+/* P_X and y share 0x20000 bytes, checked before selecting a batch.
+ * During attention P_A holds at most 0x4000 bytes, ending at F_P. The FF
+ * projection can reuse F_P, ending at 0x45000 before L2_PAR.
+ * Gate/up output follows the two D-wide tiles (end <= 0xd8500). Flush it
+ * before the arena is returned to DMA for down projection and attention. */
+#define P_X   ((float *)(L2B + 0x0D000))
+#define P_A   ((int8_t *)(L2B + 0x2D000))
+#define P_GU  ((float *)(L2B + 0xE0000))  /* up to 0x100000 bytes before L2_CTX */
+
+/* A larger batch is legal only if every phase fits. Check both activation
+ * lifetimes because FF can reuse the attention scratch after attention. */
+static int prefillFits(uint32_t rows)
+{
+    return rows * (gD + gQKV) * sizeof(float) <= 0x20000u &&
+           rows * gD <= 0x4000u && rows * gFF <= 0x24000u &&
+           2u * rows * gFF * sizeof(float) <= 0x100000u;
+}
+
+/* Two adjacent queries share a KV prefix. Preserve the original reduction
+ * order for each 64-wide head. Only the second query sees the last key.
+ * The projection output overwrites the consumed Q vectors in place. */
+static inline float dot64(const float *q, const float *k)
+{
+    __float8 a = (__float8)(0.f), b = (__float8)(0.f);
+    uint32_t i;
+    for (i = 0; i < 64u; i += 16u) {
+        a += *(const __float8 *)(q + i) * *(const __float8 *)(k + i);
+        b += *(const __float8 *)(q + i + 8) * *(const __float8 *)(k + i + 8);
+    }
+    return hsum8(a + b) * gAttScale;
+}
+
+static void attentionPair(float *q0, float *q1, const float *keys, const float *values, uint32_t T)
+{
+    float *p0 = F_P, *p1 = F_P + gTmax;
+    uint32_t t, i;
+    for (t = 0; t < T; t++) {
+        const float *k = keys + t * gKVD;
+        p0[t] = dot64(q0, k);
+        p1[t] = dot64(q1, k);
+    }
+    p1[T] = dot64(q1, keys + T * gKVD);
+    causalSoftmax(p0, T);
+    causalSoftmax(p1, T + 1u);
+    for (i = 0; i < 64u; i += 32u) {
+        __float8 a0 = (__float8)(0.f), a1 = a0, a2 = a0, a3 = a0;
+        __float8 b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+        const __float8 *v;
+        __float8 w;
+        for (t = 0; t < T; t++) {
+            __float8 u = (__float8)(p0[t]);
+            w = (__float8)(p1[t]);
+            v = (const __float8 *)(values + t * gKVD + i);
+            a0 += u * v[0]; a1 += u * v[1]; a2 += u * v[2]; a3 += u * v[3];
+            b0 += w * v[0]; b1 += w * v[1]; b2 += w * v[2]; b3 += w * v[3];
+        }
+        v = (const __float8 *)(values + T * gKVD + i);
+        w = (__float8)(p1[T]);
+        b0 += w * v[0]; b1 += w * v[1]; b2 += w * v[2]; b3 += w * v[3];
+        *(__float8 *)(q0+i) = a0; *(__float8 *)(q0+i+8) = a1;
+        *(__float8 *)(q0+i+16) = a2; *(__float8 *)(q0+i+24) = a3;
+        *(__float8 *)(q1+i) = b0; *(__float8 *)(q1+i+8) = b1;
+        *(__float8 *)(q1+i+16) = b2; *(__float8 *)(q1+i+24) = b3;
+    }
+}
+
+/* Called after all new K/V rows have been written back to DDR. */
+static int attentionBlock(float *y, uint32_t layer, uint32_t pos, uint32_t rows)
+{
+    const uint8_t *k = KVBASE + (size_t)layer * 2u * gTmax * gKvRow;
+    const uint8_t *v = k + (size_t)gTmax * gKvRow;
+    uint32_t r, h, group = gNH / gNKV;
+    uint64_t start = __TSC;
+    if (engDmaStart(k, L2_KT, gKvRow, pos + rows) || engDmaWait() ||
+        engDmaStart(v, L2_VT, gKvRow, pos + rows) || engDmaWait()) return -1;
+    gPh[6] += __TSC - start;
+    start = __TSC;
+    for (h = 0; h < gNH; h++) {
+        uint32_t off = (h / group) * 64u;
+        for (r = 0; r < rows; r += 2u) {
+            float *q = y + r * gQKV + h * 64u;
+            attentionPair(q, q + gQKV, (const float *)L2_KT + off,
+                          (const float *)L2_VT + off, pos + r + 1u);
+        }
+    }
+    gPh[1] += __TSC - start;
+    return 0;
+}
+
+static int prefillRows(const uint32_t *ids, uint32_t pos, uint32_t rows, int shared, int last, uint32_t *outTok, float *score)
+{
+    int shape = rows == 16u ? 6 : (rows == 8u ? 4 : 2);
+    float *y = P_X + rows * gD;
+    const uint32_t D = gD, FF = gFF, Q = gQKV, half = gHD / 2u;
+    const size_t tile = (size_t)(D + 5u) * 128u;
+    uint32_t l, r, i;
+    float sa[16], cs[16][64], sn[16][64];
+    for (r = 0; r < rows; r++) {
+        const uint8_t *tb = BLOB + gEmbOff + (ids[r] / 128u) * tile;
+        uint32_t col = ids[r] % 128u;
+        float b = ((const float *)(tb + D * 128u))[col];
+        for (i = 0; i < D; i++) P_X[r * D + i] = (float)(int8_t)tb[i * 128u + col] * b;
+        for (i = 0; i < half; i++) {
+            float a = (float)(pos + r) * gInvFreq[i];
+            cs[r][i] = cosf(a); sn[r][i] = sinf(a);
+        }
+    }
+    for (l = 0; l < gNL; l++) {
+        const uint8_t *qkv = BLOB + gLayerOff[l], *o = qkv + (Q / 128u) * tile;
+        const uint8_t *gu = o + (D / 128u) * tile, *dn = gu + (2u * FF / 128u) * tile;
+        const float *bias = (const float *)L2_PAR, *n1 = bias + Q, *n2 = n1 + D;
+        engCopy(dn + (size_t)D * (FF + 5u), L2_PAR, (Q + 2u * D) * 4u);
+        for (r = 0; r < rows; r++) {
+            rmsnorm(P_X + r * D, n1, F_H, D);
+            sa[r] = quantVec(F_H, D, P_A + r * D);
+        }
+        CacheP_wb(P_A, rows * D, CacheP_TYPE_L1D);
+        if (engLinearRows(shape, P_A, sa, qkv, D, Q, 128u, y)) return -1;
+        if (shared) {
+            for (r = 0; r < rows; r++) appendKV(y + r * Q, l, pos + r, bias, cs[r], sn[r]);
+            if (attentionBlock(y, l, pos, rows)) return -1;
+            for (r = 0; r < rows; r++) sa[r] = quantVec(y + r * Q, D, P_A + r * D);
+        } else {
+            for (r = 0; r < rows; r++) {
+                memcpy(F_QKV, y + r * Q, Q * sizeof(float));
+                appendAndAttend(l, pos + r, bias, cs[r], sn[r]);
+                sa[r] = quantVec(F_ATT, D, P_A + r * D);
+            }
+        }
+        CacheP_wb(P_A, rows * D, CacheP_TYPE_L1D);
+        if (engLinearRows(shape, P_A, sa, o, D, D, 128u, y)) return -1;
+        for (i = 0; i < rows * D; i++) P_X[i] += y[i];
+        for (r = 0; r < rows; r++) {
+            rmsnorm(P_X + r * D, n2, F_H, D);
+            sa[r] = quantVec(F_H, D, P_A + r * D);
+        }
+        CacheP_wb(P_A, rows * D, CacheP_TYPE_L1D);
+        if (engLinearRows(shape, P_A, sa, gu, D, 2u * FF, 128u, P_GU)) {
+            CacheP_wbInv(P_GU, 2u * rows * FF * sizeof(float), CacheP_TYPE_L1D);
+            return -1;
+        }
+        for (r = 0; r < rows; r++) {
+            float *gate = P_GU + r * 2u * FF;
+            siluMulVec(gate, gate + FF, gate, FF);
+            sa[r] = quantVec(gate, FF, P_A + r * FF);
+        }
+        CacheP_wbInv(P_GU, 2u * rows * FF * sizeof(float), CacheP_TYPE_L1D);
+        CacheP_wb(P_A, rows * FF, CacheP_TYPE_L1D);
+        if (engLinearRows(shape + 1, P_A, sa, dn, FF, D, gNbD, y)) return -1;
+        for (i = 0; i < rows * D; i++) P_X[i] += y[i];
+    }
+    if (last) {
+        memcpy(F_X, P_X + (rows - 1u) * D, D * sizeof(float));
+        engHead(outTok, score);
+    }
+    return 0;
 }
 
 /* ---------- blob header (decoder, magic 'LLM1') ----------
@@ -480,10 +694,38 @@ static void rpcService(void)
     uint32_t i, n; float sc = 0.f; uint64_t t0 = __TSC;
     switch (gRpcCmd) {
     case 0: gPos = 0; gRpcBuf[0] = 0; break;
-    case 1:
+    case 14: /* up to sixteen rows with shared causal attention */
+    case 13: /* sixteen rows when all workspaces fit */
+    case 12: /* eight rows when space permits, then four, then serial */
+    case 11: /* four rows, same wire format as command 1 */
+    case 1: {
+        uint32_t sharedRows = 0;
         n = gRpcBuf[0]; if (n > 103u || gPos + n >= gTmax) { gRpcBuf[0] = 0xFFFFFFFFu; break; }
-        for (i = 0; i < n; i++) { uint32_t id = gRpcBuf[1 + i]; engForward(id, gPos, i == n - 1u, &gLast, &sc); gPos++; }
-        gRpcBuf[0] = n; break;
+        i = 0;
+        if (gRpcCmd != 1u) {
+            uint32_t rows;
+            int use16 = gRpcCmd >= 13u && prefillFits(16u);
+            int use8 = gRpcCmd >= 12u && prefillFits(8u);
+            if (gEncMode) { gRpcBuf[0] = 0xFFFFFFFFu; break; }
+            for (i = 0; i < n; i++) if (gRpcBuf[1 + i] >= gV) break;
+            if (i != n) { gRpcBuf[0] = 0xFFFFFFFFu; break; }
+            for (i = 0; i + 4u <= n; i += rows) {
+                int shared;
+                rows = use16 && n - i >= 16u ? 16u : (use8 && n - i >= 8u ? 8u : 4u);
+                shared = gRpcCmd == 14u && gHD == 64u && gPos + rows <= gKvCh;
+                if (prefillRows(gRpcBuf + 1 + i, gPos, rows, shared, i + rows == n, &gLast, &sc)) {
+                    gPos -= i; gRpcBuf[0] = 0xFFFFFFFDu; break;
+                }
+                if (shared) sharedRows += rows;
+                gPos += rows;
+            }
+            if (gRpcBuf[0] != n) break;
+        }
+        for (; i < n; i++) { uint32_t id = gRpcBuf[1 + i]; engForward(id, gPos, i == n - 1u, &gLast, &sc); gPos++; }
+        /* Report completed 16-row groups in the reply after consuming all IDs. */
+        if (gRpcCmd == 13u) gRpcBuf[1] = prefillFits(16u) ? n / 16u : 0u;
+        if (gRpcCmd == 14u) gRpcBuf[1] = sharedRows;
+        gRpcBuf[0] = n; break; }
     case 2: {
         uint32_t ng = gRpcBuf[0], eos = gRpcBuf[1], out = 0;
         if (ng > 100u) ng = 100u;
@@ -617,12 +859,6 @@ static void rmsnormN(const float *x, const float *w, float *out, uint32_t n, flo
     for (i = 0; i < n; i += 8) *(__float8 *)(out + i) = *(const __float8 *)(x + i) * vi * *(const __float8 *)(w + i);
 }
 /* dst[c] (=|+=) o8[c] * sc * b[c], c < n (multiple of 8), 8 at a time */
-static void deqRow(const int8_t *restrict o8, const float *restrict b, float sc, float *restrict dst, uint32_t n, int add)
-{
-    uint32_t c; __float8 vs = (__float8)(sc);
-    if (add) for (c = 0; c < n; c += 8) *(__float8 *)(dst + c) += __convert_float8(__convert_int8(*(const char8 *)(o8 + c))) * vs * *(const __float8 *)(b + c);
-    else     for (c = 0; c < n; c += 8) *(__float8 *)(dst + c)  = __convert_float8(__convert_int8(*(const char8 *)(o8 + c))) * vs * *(const __float8 *)(b + c);
-}
 /* mode 0: dst[m*ldd + j*nblk + c] = value;  mode 1 (gate/up interleaved tiles): dst = silu(g)*u ;  mode 2: dst += value (residual) */
 static int encLinear(int kind, const int8_t *A, const float *sa, uint32_t rows, const uint8_t *W, uint32_t K, uint32_t Ntot, uint32_t nblk, int mode, float *dst, uint32_t ldd)
 {
